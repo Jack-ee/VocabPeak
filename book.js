@@ -10,7 +10,7 @@
 //     去读那篇)、在单词本里的状态 (斩 / 取消斩 / 加入单词本); 卡片里也能
 //     上一个 / 下一个
 //   • 🎧 导出音频 (v155/v156): 这一页做成 MP3 拷到别的设备听 —— 听记版 (英 英 中) 或
-//     默写版 (慢速两遍 + 留白), 也可两个都导
+//     默写版 (慢速两遍 + 留白), 也可两个都导; v160 批量导出: 页码范围 → 一个 ZIP
 // 页码按 PDF 分页: 封面之后第 1 页 = #1–#32, 共 120 页。
 // ============================================================
 window.Book = (function () {
@@ -152,6 +152,17 @@ window.Book = (function () {
                                 <button data-axmode="listen"><b>\u{1F442} 听记版</b><small>英文读两遍 + 中文释义, 节奏快, 平时听</small><small class="bk-zh-state" id="bk-zh-state">正在检查中文释义…</small></button>
                                 <button data-axmode="write"><b>\u270D\uFE0F 默写版</b><small>慢速读两遍, 留 5 秒写, 听写用</small></button>
                                 <button data-axmode="both"><b>两个都导出</b><small>下载两个 MP3</small></button>
+                                <button data-axbatch><b>\u{1F4E6} 批量导出多页…</b><small>选页码范围, 打成一个 ZIP (每页一个 MP3)</small></button>
+                                <span class="bk-batch" id="bk-batch" hidden>
+                                    <label>第 <input id="bk-b-from" type="number" inputmode="numeric" min="1" max="${max}" value="${page}"> – <input id="bk-b-to" type="number" inputmode="numeric" min="1" max="${max}" value="${Math.min(max, page + 9)}"> 页</label>
+                                    <select id="bk-b-mode">
+                                        <option value="listen">\u{1F442} 听记版</option>
+                                        <option value="write">\u270D\uFE0F 默写版</option>
+                                        <option value="both">两个都要</option>
+                                    </select>
+                                    <button class="bk-btn bk-main" id="bk-b-go">打包下载</button>
+                                    <small>一次最多 30 页; 手机上 10 页左右约 1 分钟</small>
+                                </span>
                             </span>
                         </span>
                         <button class="bk-btn bk-main" id="bk-dic" title="听发音写英文, 整页">\u{1F4DD} 默写这一页</button>
@@ -320,7 +331,37 @@ window.Book = (function () {
         if (ab) {
             if (!menu) return;
             menu.hidden = !menu.hidden;
-            if (!menu.hidden) checkZh();
+            if (!menu.hidden) {
+                const bf = root.querySelector('#bk-batch');
+                if (bf) bf.hidden = true;            // 每次打开都从版式选择开始
+                checkZh();
+            }
+            return;
+        }
+        // v160: 批量导出 —— 页码范围 + 版式, 一个 ZIP
+        if (t.closest('[data-axbatch]')) {
+            const bf = root.querySelector('#bk-batch');
+            if (bf) { bf.hidden = !bf.hidden; if (!bf.hidden) root.querySelector('#bk-b-from')?.focus(); }
+            return;
+        }
+        if (t.closest('#bk-b-cancel')) { window.AudioExport?.cancelBatch?.(); t.closest('#bk-b-cancel').textContent = '正在停…'; return; }
+        if (t.closest('#bk-b-go')) {
+            if (!window.AudioExport) { window.App?.showToast?.('导出模块没加载 (audio-export.js): 确认已上传到网站, 再刷新页面', 5000); return; }
+            const max  = pageCount();
+            const clamp = (v) => Math.max(1, Math.min(max, Math.round(Number(v) || 1)));
+            const from = clamp(root.querySelector('#bk-b-from')?.value);
+            const to   = clamp(root.querySelector('#bk-b-to')?.value);
+            const mv   = root.querySelector('#bk-b-mode')?.value || 'listen';
+            const modes = mv === 'both' ? ['listen', 'write'] : [mv];
+            if (menu) menu.hidden = true;
+            const btn  = root.querySelector('#bk-audio');
+            const cx   = document.createElement('button');
+            cx.className = 'bk-btn';
+            cx.id        = 'bk-b-cancel';
+            cx.textContent = '取消';
+            btn?.closest('.bk-audio-wrap')?.after(cx);
+            window.AudioExport.exportPages(from, to, modes, rowsOf, headOf, btn)
+                .finally(() => { try { cx.remove(); } catch (e) {} });
             return;
         }
         const pick = t.closest('[data-axmode]');
@@ -333,6 +374,7 @@ window.Book = (function () {
             (async () => { for (const m of modes) await window.AudioExport.exportPage(page, rows, btn, headOf, m); })();
             return;
         }
+        if (t.closest('#bk-audio-menu')) return;      // 菜单里的输入框 / 下拉: 不收起
         if (menu && !menu.hidden) menu.hidden = true;
         if (t.closest('#bk-sh-x') || t === root.querySelector('#bk-sheet-ov')) { closeSheet(); return; }
         if (t.closest('#bk-sh-prev')) { stepSheet(-1); return; }
@@ -386,6 +428,7 @@ window.Book = (function () {
         });
         root.addEventListener('keydown', (e) => {
             if (e.target && e.target.id === 'bk-page' && e.key === 'Enter') { e.preventDefault(); e.target.blur(); }
+            if (e.target && /^bk-b-(from|to)$/.test(e.target.id) && e.key === 'Enter') { e.preventDefault(); root.querySelector('#bk-b-go')?.click(); }
             if (e.target && e.target.id === 'bk-find' && e.key === 'Enter' && !e.isComposing) { e.preventDefault(); find(e.target.value); }
         });
         document.addEventListener('keydown', (e) => {
@@ -404,6 +447,7 @@ window.Book = (function () {
         // 今日任务 / 斩 / 同步拉取之后, 刷新每行的状态标签
         window.addEventListener('hsv:datachanged', (ev) => {
             if (ev && ev.detail && ev.detail.source === 'book') return;
+            if (window.AudioExport?.isBusy?.()) return;   // v160: 导出中不重画 (按钮上有进度)
             if (active() && B()) { const n = sheetN; render(); if (n) openSheet(n); }
         });
         if (active()) render();

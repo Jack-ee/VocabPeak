@@ -6,6 +6,7 @@
 //   • 默写本一页两种版式 (v156): 听记版 = 英 · 英 · 中文释义, 节奏紧凑, 平时听;
 //     默写版 = 慢速读两遍, 后面留 5 秒写。中文和慢速发音音频包里没有, 经 TTS
 //     代理在线合成 (gpt-4o-mini-tts 不理 speed 参数, 慢速靠 instructions), 合成过的缓存在本机
+//   • v160: 默写本批量导出 —— 选页码范围 (一次最多 30 页) 和版式, 打成一个 ZIP (每页一个 MP3)
 //   • v158: 中文释义随音频包发布 (生成器 z- 分片, 释义整理规则 zhSpeech 与生成器 zh_speech
 //     逐行一致), 不再依赖在线合成; 选版式菜单里先告诉你这台设备能不能读出中文
 //   • 音频包里没有的 (没下载 / 不是最新), 用神经语音缓存或经 TTS 代理现合成兜底;
@@ -268,18 +269,70 @@ window.AudioExport = (function () {
         return String(s || 'audio').replace(/[^\x20-\x7E]|[\\/:*?"<>|#%]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'audio';
     }
     /** Hands the MP3 to the browser as a download. */
-    function save(bytes, name) {
-        const blob = new Blob([bytes], { type: 'audio/mpeg' });
-        const url  = URL.createObjectURL(blob);
-        const a    = document.createElement('a');
-        a.href     = url;
-        a.download = safeName(name) + '.mp3';
+    function save(bytes, name, ext, type) {
+        const parts = Array.isArray(bytes) ? bytes : [bytes];
+        const blob  = new Blob(parts, { type: type || 'audio/mpeg' });
+        const url   = URL.createObjectURL(blob);
+        const a     = document.createElement('a');
+        a.href      = url;
+        a.download  = safeName(name) + (ext || '.mp3');
         a.style.display = 'none';
         document.body.appendChild(a);
         a.click();
         setTimeout(() => { try { URL.revokeObjectURL(url); a.remove(); } catch (e) {} }, 60000);
         return a.download;
     }
+
+    // ─── ZIP (批量导出) ─────────────────────────────────────
+    // 只存不压 (MP3 本身已压缩, 再压省不了几个字节, 还费手机电): 本地文件头 + 数据,
+    // 末尾中央目录。文件名只用 ASCII。返回 Blob 分段, 交给 save(), 不拼成一整块内存。
+    let CRC_T = null;
+    function crc32(b) {
+        if (!CRC_T) {
+            CRC_T = new Uint32Array(256);
+            for (let n = 0; n < 256; n++) {
+                let c = n;
+                for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+                CRC_T[n] = c >>> 0;
+            }
+        }
+        let c = 0xFFFFFFFF;
+        for (let i = 0; i < b.length; i++) c = CRC_T[(c ^ b[i]) & 0xFF] ^ (c >>> 8);
+        return (c ^ 0xFFFFFFFF) >>> 0;
+    }
+    /** Packs [{name, bytes}] into a stored (uncompressed) ZIP; returns Blob parts. */
+    function zipParts(files) {
+        const parts = [];
+        const cdir  = [];
+        let   off   = 0;
+        files.forEach(f => {
+            const name = new TextEncoder().encode(f.name);
+            const crc  = crc32(f.bytes);
+            const size = f.bytes.length;
+            const lh   = new DataView(new ArrayBuffer(30));
+            lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true);
+            lh.setUint16(8, 0, true);          lh.setUint16(10, 0, true);
+            lh.setUint16(12, 0x21, true);      lh.setUint32(14, crc, true);
+            lh.setUint32(18, size, true);      lh.setUint32(22, size, true);
+            lh.setUint16(26, name.length, true);
+            parts.push(new Uint8Array(lh.buffer), name, f.bytes);
+            const ch = new DataView(new ArrayBuffer(46));
+            ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true);  ch.setUint16(6, 20, true);
+            ch.setUint16(14, 0x21, true);      ch.setUint32(16, crc, true);
+            ch.setUint32(20, size, true);      ch.setUint32(24, size, true);
+            ch.setUint16(28, name.length, true);
+            ch.setUint32(42, off, true);
+            cdir.push(new Uint8Array(ch.buffer), name);
+            off += 30 + name.length + size;
+        });
+        const cdSize = cdir.reduce((n, x) => n + x.length, 0);
+        const end    = new DataView(new ArrayBuffer(22));
+        end.setUint32(0, 0x06054b50, true);
+        end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+        end.setUint32(12, cdSize, true);      end.setUint32(16, off, true);
+        return parts.concat(cdir, [new Uint8Array(end.buffer)]);
+    }
+
     function mmss(sec) {
         const s = Math.round(sec);
         return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
@@ -348,8 +401,7 @@ window.AudioExport = (function () {
         return run(btn, storyScript(lesson, voices), name);
     }
 
-    // 页码范围与生成器 BOOK_ZH_PAGES 一致 (试用); 放开到全部后改这里的文字
-    const ZH_HOWTO = '中文释义随音频包发布, 目前试用只有默写本第 1–12 页; 这几页读不出就到 设置 → 语音 点「下载音频包」更新。其他页要等音频包放开到全部, 或在 设置 → 语音 填 OpenAI 密钥和 TTS 代理在线合成。';
+    const ZH_HOWTO = '中文释义随音频包发布: 到 设置 → 语音 点「下载音频包」更新 (全书中文约 34 MB, 要手动下一次); 或在 设置 → 语音 填 OpenAI 密钥和 TTS 代理, 在线合成。';
 
     /** Checks whether Chinese meanings for these rows can be exported: {pack, online, ok}. */
     async function zhStatus(rows) {
@@ -365,6 +417,74 @@ window.AudioExport = (function () {
         return { pack: pack, online: online, ok: pack || online, howto: ZH_HOWTO };
     }
 
+    // 批量导出: 一次最多 BATCH_MAX 页 (默写版一页约 2 MB, 30 页两个版式约 70 MB, 手机内存吃得消)
+    const BATCH_MAX = 30;
+    let   cancelReq = false;
+    /** Asks a running batch export to stop after the current page. */
+    function cancelBatch() { cancelReq = true; }
+
+    /** Exports pages from..to as one ZIP of MP3s (one per page and mode); modes = ['listen'] / ['write'] / both. */
+    async function exportPages(from, to, modes, rowsOf, headOf, btn) {
+        if (busy) return null;
+        const lo = Math.max(1, Math.min(from, to)), hi = Math.max(from, to);
+        if (hi - lo + 1 > BATCH_MAX) {
+            notify(btn, '一次最多 ' + BATCH_MAX + ' 页 (手机内存有限), 请分几次导出, 例如 ' + lo + '–' + (lo + BATCH_MAX - 1) + '。', true);
+            return null;
+        }
+        const ms     = (modes && modes.length ? modes : ['listen']).filter(m => m === 'listen' || m === 'write');
+        const voices = window.App?.getPackVoices?.() || [];
+        busy = true; cancelReq = false;
+        const label = btn ? btn.innerHTML : '';
+        if (btn) btn.disabled = true;
+        const files = [];
+        let   secs = 0, empty = 0, missEn = 0, missZh = 0, synth = 0, err = '';
+        try {
+            outer:
+            for (let pg = lo; pg <= hi; pg++) {
+                const rows = rowsOf(pg);
+                const n0   = rows.length ? rows[0][0] : 0;
+                const n1   = rows.length ? rows[rows.length - 1][0] : 0;
+                for (const m of ms) {
+                    if (cancelReq) break outer;
+                    const r = await build(pageScript(rows, voices, headOf, m), (k, n) => {
+                        if (btn) btn.textContent = '打包中 第 ' + pg + ' 页 (' + (pg - lo + 1) + '/' + (hi - lo + 1) + ') ' + Math.round(k * 100 / n) + '%';
+                    });
+                    if (!r.clips) { empty++; continue; }
+                    files.push({ name: safeName('Dictation p' + String(pg).padStart(3, '0') + ' (' + n0 + '-' + n1 + ') ' + m) + '.mp3', bytes: r.bytes });
+                    secs   += r.seconds;
+                    missZh += r.missingZh || 0;
+                    missEn += r.missing.length - (r.missingZh || 0);
+                    synth  += r.synth || 0;
+                    if (r.synthErr) err = r.synthErr;
+                }
+            }
+            if (!files.length) {
+                notify(btn, cancelReq ? '已取消。' : '这些页在音频包里都没有录音, 先到 设置 → 语音 点「下载音频包」。', true);
+                return { files: 0 };
+            }
+            const tag  = ms.length > 1 ? 'listen+write' : ms[0];
+            const name = 'Dictation p' + String(lo).padStart(3, '0') + '-' + String(hi).padStart(3, '0') + ' ' + tag;
+            const zp   = zipParts(files);
+            const size = zp.reduce((n, x) => n + x.length, 0);
+            const file = save(zp, name, '.zip', 'application/zip');
+            let   msg  = (cancelReq ? '已取消, 已完成的部分照样导出: ' : '已导出 ') + file + ' (' + files.length + ' 个 MP3, 共 '
+                       + mmss(secs) + ', ' + (size / 1048576).toFixed(1) + ' MB), 在浏览器的下载里, 解压后拷到孩子的设备。';
+            if (synth)  msg += ' 其中 ' + synth + ' 处在线合成。';
+            if (missEn) msg += ' ' + missEn + ' 处英文没有录音, 已跳过。';
+            if (missZh) msg += ' ' + missZh + ' 个中文释义没读出来: ' + ZH_HOWTO + (err ? ' (在线合成失败: ' + err + ')' : '');
+            if (empty)  msg += ' ' + empty + ' 个文件因为整页没有录音没导出。';
+            notify(btn, msg, false);
+            return { files: files.length, file: file, bytes: size, seconds: secs, missingZh: missZh };
+        } catch (e) {
+            console.error('[AudioExport] 批量导出失败', e);
+            notify(btn, '批量导出失败: ' + (e && e.message || e), true);
+            return null;
+        } finally {
+            busy = false; cancelReq = false;
+            if (btn) { btn.disabled = false; btn.innerHTML = label; }
+        }
+    }
+
     /** Exports one dictation-book page; mode 'listen' (word, word, Chinese) or 'write' (slow, with writing pauses). */
     function exportPage(pg, rows, btn, headOf, mode) {
         const m      = mode === 'listen' ? 'listen' : 'write';
@@ -378,6 +498,12 @@ window.AudioExport = (function () {
     return {
         exportLesson: exportLesson,
         exportPage  : exportPage,
+        exportPages : exportPages,
+        cancelBatch : cancelBatch,
+        isBusy      : () => busy,
+        zipParts    : zipParts,
+        crc32       : crc32,
+        BATCH_MAX   : BATCH_MAX,
         build       : build,
         storyScript : storyScript,
         pageScript  : pageScript,

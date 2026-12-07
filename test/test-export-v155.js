@@ -3,6 +3,7 @@
 //   • AI 短文阅读页「🎧 导出音频」: 下载一个 MP3, 句子按朗读者从音频包取, 缺的句子跳过并提示
 //   • 默写本「🎧 导出音频」: 选版式 —— 默写版 (慢速两遍 + 留白) / 听记版 (英 英 中) / 两个都导
 //   • 没装音频包时只提示 (留在工具条下方), 不下载; 配了 TTS 代理则在线合成兜底, 第二次用缓存
+//   • 批量导出 (v160): 页码范围 + 版式 → 一个 ZIP, 超过 30 页让分批
 //   • audio-export.js 没部署时按钮给出提示, 不是没反应
 //   • 「🖨 打印」: 打印稿含标题、全部段落、目标词加粗、词表; 打印媒体下只显示打印稿;
 //     译文开着时附段译
@@ -67,6 +68,7 @@ sec('MP3 拼接');
     const s = A.silentFrame(fa[0].head);
     ok(s.bytes.length === 144 && Math.abs(s.ms - 24) < 0.01, '静音帧 144 字节 = 24 ms', s.bytes.length + ' / ' + s.ms);
     ok(A.concat([{ gap: 500 }]).bytes.length === 0, '没有片段时输出为空');
+    ok(A.crc32(Buffer.from('123456789')) === 0xCBF43926, 'CRC32 标准校验值');
     const C44 = (() => { const o = path.join(TMP, 'c44.mp3');
         spawnSync('ffmpeg', ['-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine=f=500:d=0.5', '-ac', '1', '-ar', '44100', '-b:a', '64k', o]);
         return fs.readFileSync(o); })();
@@ -373,6 +375,71 @@ srv.listen(0, async () => {
             ok(pr.errors === '' && Math.abs(pr.dur - exp) < exp * 0.05, '英 英 中 都在, 时长对得上', pr.dur + ' vs ' + exp.toFixed(1));
             const note = await page.evaluate(() => document.querySelector('.bk-top + .ax-note')?.textContent || '');
             ok(!/没读出来/.test(note), '没有缺中文的提示', note);
+            ok(!errors.length, '无页面错误', errors.join(' | '));
+            await ctx.close();
+        }
+
+        sec('批量导出 (v160): 页码范围 → 一个 ZIP');
+        {
+            const pages = await (async () => {
+                const ctx0 = await browser.newContext();
+                const p0   = await ctx0.newPage();
+                await p0.goto(base + '/__seed__');
+                await p0.addScriptTag({ path: path.join(H.DIR, 'book-3500.js') });
+                await p0.addScriptTag({ path: path.join(H.DIR, 'audio-export.js') });
+                const r = await p0.evaluate(() => { const B = window.HSV_BOOK;
+                    const pg = (p) => B.rows.filter(r => r[0] >= B.pages[p - 1] && r[0] < B.pages[p]).map(r => [r[0], r[1], AudioExport.zhSpeech(r[3])]);
+                    return { 2: pg(2), 3: pg(3) }; });
+                await ctx0.close();
+                return r;
+            })();
+            const a = Array.from(CLIP_A), b = Array.from(CLIP_B);
+            const rows = pages[2].concat(pages[3]);
+            const pack = rows.map(r => ['ash|' + norm(r[1]), a])
+                .concat([...new Set(rows.map(r => r[2]).filter(Boolean))].map(t => ['ash|' + norm(t), b]));
+            const { ctx, page, errors } = await fresh(browser, base, pack);
+            await page.evaluate(() => DB.setPref('book_page', '2'));
+            await page.click('.nav-tab[data-nav="book"]');
+            await page.waitForSelector('#bk-audio');
+            await page.click('#bk-audio');
+            await page.click('[data-axbatch]');
+            ok(await page.isVisible('#bk-b-from') && await page.inputValue('#bk-b-from') === '2', '批量: 默认从当前页起');
+            await page.fill('#bk-b-from', '2');
+            await page.fill('#bk-b-to', '3');
+            ok(await page.isVisible('#bk-batch'), '在输入框里点击不收起菜单');
+            await page.selectOption('#bk-b-mode', 'both');
+            const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 60000 }), page.click('#bk-b-go')]);
+            const f   = await readDownload(dl);
+            ok(f.name === 'Dictation p002-003 listen+write.zip', 'ZIP 文件名带页码范围与版式', f.name);
+            const zf  = path.join(TMP, 'batch.zip');
+            fs.writeFileSync(zf, f.buf);
+            const ls  = spawnSync('python3', ['-I', '-c',
+                'import sys, zipfile, json\nz = zipfile.ZipFile(sys.argv[1])\nprint(json.dumps({"bad": z.testzip(), "names": z.namelist()}))', zf], { encoding: 'utf8' });
+            const zi  = JSON.parse(ls.stdout || '{}');
+            ok(zi.bad === null && zi.names && zi.names.length === 4, 'ZIP 完好, 2 页 × 2 版式 = 4 个 MP3', ls.stdout + ls.stderr);
+            ok((zi.names || []).join('|') === [2, 3].flatMap(p => ['listen', 'write'].map(m =>
+                'Dictation p00' + p + ' (' + pages[p][0][0] + '-' + pages[p][pages[p].length - 1][0] + ') ' + m + '.mp3')).join('|'),
+               '每页每个版式一个 MP3, 按页排好', JSON.stringify(zi.names));
+            const ex = spawnSync('python3', ['-I', '-c',
+                'import sys, zipfile\nz = zipfile.ZipFile(sys.argv[1])\nn = [x for x in z.namelist() if "p003" in x and "listen" in x][0]\nopen(sys.argv[2], "wb").write(z.read(n))', zf, path.join(TMP, 'p3.mp3')]);
+            const p3  = probe(fs.readFileSync(path.join(TMP, 'p3.mp3')));
+            const n3  = pages[3].length;
+            const exp = n3 * (0.9 * 2 + 0.6 + 0.5 + 0.6 + 1.3) + 1.3;
+            ok(ex.status === 0 && p3.errors === '' && Math.abs(p3.dur - exp) < exp * 0.05, 'ZIP 里的 MP3 能播, 英英中都在', p3.dur + ' vs ' + exp.toFixed(1));
+            const note = await page.evaluate(() => document.querySelector('.bk-top + .ax-note')?.textContent || '');
+            ok(/4 个 MP3/.test(note) && !/没读出来/.test(note), '结果写明几个文件', note);
+            ok(!(await page.$('#bk-b-cancel')), '取消按钮用完收起');
+            // 超过 30 页: 不导, 让分批
+            await page.click('#bk-audio');
+            await page.click('[data-axbatch]');
+            await page.fill('#bk-b-from', '1');
+            await page.fill('#bk-b-to', '40');
+            let got = false;
+            page.on('download', () => { got = true; });
+            await page.click('#bk-b-go');
+            await page.waitForTimeout(400);
+            const n2 = await page.evaluate(() => [...document.querySelectorAll('.ax-note, #toast-container .toast')].map(e => e.textContent).join(' | '));
+            ok(!got && /最多 30 页/.test(n2), '一次超过 30 页: 提示分批', n2);
             ok(!errors.length, '无页面错误', errors.join(' | '));
             await ctx.close();
         }

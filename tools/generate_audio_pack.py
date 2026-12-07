@@ -49,7 +49,7 @@ tidied for speech by zh_speech(), which must stay identical to zhSpeech() in
 audio-export.js (test/test-export-v155.js checks every row): part-of-speech
 tags and bracketed notes dropped, at most three senses. Clips go into their
 own "z-NNN" shards (ten book pages each, about 3 MB), so the other shards stay
-byte-identical. BOOK_ZH_PAGES (default "1-12", a trial tenth of the book) or
+byte-identical. BOOK_ZH_PAGES (default "all"; the trial used "1-12") or
 the env PACK_BOOK_PAGES picks the pages; "all" covers the whole book.
 PACK_BOOK=none switches this off.
 
@@ -212,11 +212,11 @@ ZH_INSTRUCTIONS = (
     "只读给出的文字, 不要加任何别的内容。"
 )
 ZH_PAGES_PER_SHARD = 10
-# Which dictation-book pages get Chinese meanings. Trial (2026-12): the first
-# tenth of the book, pages 1-12 (A ...). To cover the whole book change this
-# to "all" (or e.g. "1-60"), or set PACK_BOOK_PAGES in the workflow env; the
-# next build only synthesises the new pages, existing clips stay as they are.
-BOOK_ZH_PAGES = "1-12"
+# Which dictation-book pages get Chinese meanings: "all", or a range such as
+# "1-12" (the 2026-12 trial built pages 1-12 first). PACK_BOOK_PAGES in the
+# workflow env overrides it. Widening the range only synthesises new pages;
+# narrowing it prunes the clips outside it.
+BOOK_ZH_PAGES = "all"
 
 # Slimming. ENC_TAG names the encoding recipe; changing any of the three
 # settings must change the tag, so the next run converts every clip again.

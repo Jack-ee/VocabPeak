@@ -1,5 +1,11 @@
 // sw.js — VocabPeak Service Worker
 
+// hsv-v63 (?v=160) — 默写本批量导出 + 全书中文释义:
+//   • 「🎧 导出音频 → 📦 批量导出多页」: 填页码范围 (一次最多 30 页) 和版式 (听记版 / 默写版 /
+//     两个都要), 打成一个 ZIP, 每页每个版式一个 MP3; 按钮显示进度, 可取消 (已完成的照样导出)。
+//     ZIP 只存不压 (MP3 已压缩), 文件名 ASCII。
+//   • 生成器 BOOK_ZH_PAGES 改为 "all": 全书约 3770 条中文释义 (试用的第 1–12 页不重做)。
+//
 // hsv-v62 (?v=159) — 中文释义先试用前十分之一:
 //   • 生成器 BOOK_ZH_PAGES = "1-12": 只合成默写本第 1–12 页 (A 开头, 约 370 条、约 3.5 MB)
 //     的中文释义; 孩子喜欢再改成 "all" (或工作流环境变量 PACK_BOOK_PAGES), 下次构建只补新页。
@@ -819,7 +825,7 @@
 
 // 缓存名与 EMPro 隔离：Cache Storage 也是按 origin 共享的，两个应用
 // 的 CACHE_NAME 必须不同，否则会互相删除对方的缓存。
-const CACHE_NAME = 'hsv-v62';
+const CACHE_NAME = 'hsv-v63';
 const ASSETS = [
     './',
     './index.html',
