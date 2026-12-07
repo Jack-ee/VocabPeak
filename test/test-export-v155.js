@@ -74,7 +74,8 @@ sec('MP3 拼接');
         return fs.readFileSync(o); })();
     const mix = A.concat([CLIP_A, { gap: 200 }, C44]);
     ok(mix.clips === 1 && probe(mix.bytes).errors === '', '采样率不同的片段不拼进去 (免得变调)', mix.clips);
-    ok(A.safeName('S0001 a/b:c?# 中文') === 'S0001 a b c', '文件名去掉非法字符与非 ASCII', A.safeName('S0001 a/b:c?'));
+    ok(A.safeName('S0001 #0003 a/b:c?% 中文') === 'S0001 #0003 a b c', '文件名去掉非法字符与非 ASCII, 保留 #', A.safeName('S0001 #0003 a/b:c?% 中文'));
+    ok(A.pageName(16, 492, 524, 'listen') === 'p016 #0492-0524 listen', '页面文件名定宽补零', A.pageName(16, 492, 524, 'listen'));
 }
 
 // ─── 中文释义整理: 应用 zhSpeech 与生成器 zh_speech 逐行一致 (v158) ─────
@@ -195,7 +196,7 @@ srv.listen(0, async () => {
             const [dl] = await Promise.all([page.waitForEvent('download'), page.click('#ls-export-audio')]);
             const f  = await readDownload(dl);
             const pr = probe(f.buf);
-            ok(f.name === 'S0001 A Term Abroad.mp3', '文件名 = 编号 + 标题', f.name);
+            ok(f.name === 'S0001 p001-005 #0003-0136 A Term Abroad.mp3', '文件名 = 编号 + 页码 + 序号 (定宽补零) + 标题', f.name);
             ok(pr.errors === '', '导出的 MP3 解码无错', pr.errors.slice(0, 200));
             const n   = S1_SENTS.length - 1;
             const min = n * 0.85;
@@ -290,7 +291,8 @@ srv.listen(0, async () => {
             const f  = await readDownload(dl);
             const pr = probe(f.buf);
             const n  = book.length - 1;
-            ok(f.name === 'Dictation p002 (' + book[0][0] + '-' + book[book.length - 1][0] + ') write.mp3', '文件名带页码、序号与版式', f.name);
+            const p4 = (n) => String(n).padStart(4, '0');
+            ok(f.name === 'p002 #' + p4(book[0][0]) + '-' + p4(book[book.length - 1][0]) + ' write.mp3', '文件名: 页码、序号定宽补零 + 版式', f.name);
             ok(pr.errors === '', '解码无错', pr.errors.slice(0, 200));
             const expect = n * (0.9 * 2 + 1.5 + 5) + 0.6 + 0.8;
             ok(Math.abs(pr.dur - expect) < expect * 0.03, '每词两遍 + 留白, 时长对得上', pr.dur + ' vs ' + expect.toFixed(1));
@@ -410,7 +412,7 @@ srv.listen(0, async () => {
             await page.selectOption('#bk-b-mode', 'both');
             const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 60000 }), page.click('#bk-b-go')]);
             const f   = await readDownload(dl);
-            ok(f.name === 'Dictation p002-003 listen+write.zip', 'ZIP 文件名带页码范围与版式', f.name);
+            ok(f.name === 'p002-003 listen+write.zip', 'ZIP 文件名带页码范围与版式', f.name);
             const zf  = path.join(TMP, 'batch.zip');
             fs.writeFileSync(zf, f.buf);
             const ls  = spawnSync('python3', ['-I', '-c',
@@ -418,7 +420,7 @@ srv.listen(0, async () => {
             const zi  = JSON.parse(ls.stdout || '{}');
             ok(zi.bad === null && zi.names && zi.names.length === 4, 'ZIP 完好, 2 页 × 2 版式 = 4 个 MP3', ls.stdout + ls.stderr);
             ok((zi.names || []).join('|') === [2, 3].flatMap(p => ['listen', 'write'].map(m =>
-                'Dictation p00' + p + ' (' + pages[p][0][0] + '-' + pages[p][pages[p].length - 1][0] + ') ' + m + '.mp3')).join('|'),
+                'p00' + p + ' #' + String(pages[p][0][0]).padStart(4, '0') + '-' + String(pages[p][pages[p].length - 1][0]).padStart(4, '0') + ' ' + m + '.mp3')).join('|'),
                '每页每个版式一个 MP3, 按页排好', JSON.stringify(zi.names));
             const ex = spawnSync('python3', ['-I', '-c',
                 'import sys, zipfile\nz = zipfile.ZipFile(sys.argv[1])\nn = [x for x in z.namelist() if "p003" in x and "listen" in x][0]\nopen(sys.argv[2], "wb").write(z.read(n))', zf, path.join(TMP, 'p3.mp3')]);
@@ -447,12 +449,14 @@ srv.listen(0, async () => {
         sec('打印');
         {
             const { ctx, page, errors } = await fresh(browser, base, null);
-            await page.evaluate(() => { window.__printed = 0; window.print = () => { window.__printed++; }; });
+            await page.evaluate(() => { window.__printed = 0; window.print = () => { window.__printed++; window.__title = document.title; }; });
             await page.click('.nav-tab[data-nav="lessons"]');
             await page.evaluate(() => Lessons.open('S0001', 'read'));
             await page.waitForSelector('#ls-print');
             await page.click('#ls-print');
             ok(await page.evaluate(() => window.__printed) === 1, '调用了 window.print');
+            ok(await page.evaluate(() => window.__title) === 'S0001 p001-005 #0003-0136 A Term Abroad', '打印时网页标题 = 存 PDF 的文件名',
+               await page.evaluate(() => window.__title));
             const info = await page.evaluate(() => {
                 const s = document.getElementById('ls-print-sheet');
                 return { h1: s.querySelector('h1').textContent, paras: s.querySelectorAll('.pr-para').length,
@@ -470,6 +474,8 @@ srv.listen(0, async () => {
                '打印媒体下只显示打印稿');
             await page.emulateMedia({ media: 'screen' });
             ok(!(await page.isVisible('#ls-print-sheet')), '屏幕上看不到打印稿');
+            await page.evaluate(() => window.dispatchEvent(new Event('afterprint')));
+            ok(/VocabPeak/.test(await page.title()), '打印完标题恢复', await page.title());
             await page.click('#ls-read-zh-all');
             await page.click('#ls-print');
             const zh = await page.evaluate(() => document.querySelectorAll('#ls-print-sheet .pr-zh').length);

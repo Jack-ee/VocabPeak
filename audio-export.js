@@ -265,8 +265,20 @@ window.AudioExport = (function () {
 
     // ─── 保存 ───────────────────────────────────────────────
     // 文件名只用 ASCII: 部分浏览器 / 系统对中文的 blob 下载名回退成「download」(没有扩展名)
+    // v161 文件名: 定宽补零, 按名字排序就是按页 / 序号排, 标题放最后 (长短不一)
+    const pad = (n, w) => String(Math.max(0, Number(n) || 0)).padStart(w, '0');
+    /** Page file base name, e.g. "p016 #0492-0524 listen". */
+    function pageName(pg, n0, n1, mode) {
+        return 'p' + pad(pg, 3) + ' #' + pad(n0, 4) + '-' + pad(n1, 4) + (mode ? ' ' + mode : '');
+    }
+    /** Passage file base name: "S0001 p001-005 #0003-0136 A Term Abroad" (no span → "id title"). */
+    function lessonName(l) {
+        const sp = l && l.kind === 'ai' && window.HSVLex && window.HSVLex.storySpan ? window.HSVLex.storySpan(l) : null;
+        const mid = sp ? ' p' + pad(sp.p0, 3) + '-' + pad(sp.p1, 3) + ' #' + pad(sp.n0, 4) + '-' + pad(sp.n1, 4) : '';
+        return ((l && l.id) || '') + mid + ' ' + ((l && l.title) || '');
+    }
     function safeName(s) {
-        return String(s || 'audio').replace(/[^\x20-\x7E]|[\\/:*?"<>|#%]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'audio';
+        return String(s || 'audio').replace(/[^\x20-\x7E]|[\\/:*?"<>|%]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'audio';
     }
     /** Hands the MP3 to the browser as a download. */
     function save(bytes, name, ext, type) {
@@ -397,7 +409,7 @@ window.AudioExport = (function () {
     /** Exports a passage (AI story or textbook lesson) as one MP3. */
     function exportLesson(lesson, btn) {
         const voices = window.App?.getPackVoices?.() || [];
-        const name   = (lesson.id ? lesson.id + ' ' : '') + (lesson.title || '');
+        const name   = lessonName(lesson);
         return run(btn, storyScript(lesson, voices), name);
     }
 
@@ -450,7 +462,7 @@ window.AudioExport = (function () {
                         if (btn) btn.textContent = '打包中 第 ' + pg + ' 页 (' + (pg - lo + 1) + '/' + (hi - lo + 1) + ') ' + Math.round(k * 100 / n) + '%';
                     });
                     if (!r.clips) { empty++; continue; }
-                    files.push({ name: safeName('Dictation p' + String(pg).padStart(3, '0') + ' (' + n0 + '-' + n1 + ') ' + m) + '.mp3', bytes: r.bytes });
+                    files.push({ name: safeName(pageName(pg, n0, n1, m)) + '.mp3', bytes: r.bytes });
                     secs   += r.seconds;
                     missZh += r.missingZh || 0;
                     missEn += r.missing.length - (r.missingZh || 0);
@@ -463,7 +475,7 @@ window.AudioExport = (function () {
                 return { files: 0 };
             }
             const tag  = ms.length > 1 ? 'listen+write' : ms[0];
-            const name = 'Dictation p' + String(lo).padStart(3, '0') + '-' + String(hi).padStart(3, '0') + ' ' + tag;
+            const name = 'p' + pad(lo, 3) + '-' + pad(hi, 3) + ' ' + tag;
             const zp   = zipParts(files);
             const size = zp.reduce((n, x) => n + x.length, 0);
             const file = save(zp, name, '.zip', 'application/zip');
@@ -491,7 +503,7 @@ window.AudioExport = (function () {
         const voices = window.App?.getPackVoices?.() || [];
         const n0     = rows.length ? rows[0][0] : 0;
         const n1     = rows.length ? rows[rows.length - 1][0] : 0;
-        const name   = 'Dictation p' + String(pg).padStart(3, '0') + ' (' + n0 + '-' + n1 + ') ' + m;
+        const name   = pageName(pg, n0, n1, m);
         return run(btn, pageScript(rows, voices, headOf, m), name);
     }
 
@@ -511,6 +523,8 @@ window.AudioExport = (function () {
         concat      : concat,
         silentFrame : silentFrame,
         safeName    : safeName,
+        pageName    : pageName,
+        lessonName  : lessonName,
         zhSpeech    : zhSpeech,
         zhStatus    : zhStatus,
     };

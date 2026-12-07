@@ -1189,7 +1189,14 @@ window.Lessons = (function () {
         }
         sheet.innerHTML = printHtml(l, zhShown);
         document.body.classList.add('ls-printing');
-        const off = () => { document.body.classList.remove('ls-printing'); window.removeEventListener('afterprint', off); };
+        // v161: 存 PDF 时浏览器拿网页标题当文件名 —— 换成「S0001 p001-005 #0003-0136 A Term Abroad」
+        const oldTitle = document.title;
+        document.title = window.AudioExport?.lessonName?.(l) || ((l.id ? l.id + ' ' : '') + (l.title || ''));
+        const off = () => {
+            document.body.classList.remove('ls-printing');
+            document.title = oldTitle;
+            window.removeEventListener('afterprint', off);
+        };
         window.addEventListener('afterprint', off);
         try { window.print(); } catch (e) { off(); }
     }

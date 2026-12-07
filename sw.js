@@ -1,5 +1,10 @@
 // sw.js — VocabPeak Service Worker
 
+// hsv-v64 (?v=161) — 导出 / 打印文件名:
+//   • 定宽补零, 按文件名排序就是按页 / 序号排, 标题放最后:
+//     短文音频与打印 PDF「S0001 p001-005 #0003-0136 A Term Abroad」(打印时临时改网页标题,
+//     打完恢复); 默写本一页「p016 #0492-0524 listen.mp3」; 批量「p001-030 listen.zip」。
+//
 // hsv-v63 (?v=160) — 默写本批量导出 + 全书中文释义:
 //   • 「🎧 导出音频 → 📦 批量导出多页」: 填页码范围 (一次最多 30 页) 和版式 (听记版 / 默写版 /
 //     两个都要), 打成一个 ZIP, 每页每个版式一个 MP3; 按钮显示进度, 可取消 (已完成的照样导出)。
@@ -825,7 +830,7 @@
 
 // 缓存名与 EMPro 隔离：Cache Storage 也是按 origin 共享的，两个应用
 // 的 CACHE_NAME 必须不同，否则会互相删除对方的缓存。
-const CACHE_NAME = 'hsv-v63';
+const CACHE_NAME = 'hsv-v64';
 const ASSETS = [
     './',
     './index.html',
