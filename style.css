@@ -4562,3 +4562,15 @@ html {
     padding       : 6px 14px;
     cursor        : pointer;
 }
+
+/* v155: 导出音频的结果 / 原因, 显示在工具条下方 */
+.ax-note {
+    margin        : -2px 0 8px;
+    padding       : 7px 11px;
+    border-radius : 10px;
+    font-size     : 13px;
+    line-height   : 1.5;
+    background    : var(--accent-bg, #e8f3ec);
+    color         : var(--text-primary, #222);
+}
+.ax-note.ax-bad { background: #fdf1e6; color: #8a4b0f; }

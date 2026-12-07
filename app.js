@@ -463,6 +463,23 @@
         }
     }
 
+    // v155: 导出音频的兜底 —— 音频包里没有的句子 / 词, 先找神经语音缓存, 再经
+    // TTS 代理现合成 (同一朗读者音色)。没配代理或离线时返回 null; 合成失败抛错。
+    function exportTtsReady() {
+        const proxy = (window.DB?.getPref?.('tts_proxy_url', '') || '').trim();
+        return !!proxy && navigator.onLine !== false;
+    }
+    async function exportClip(text, voice) {
+        const v    = NEURAL_VOICES.includes(voice) ? voice : neuralVoice();
+        const k    = `${v}|${text}`;
+        let   blob = await ttsCacheGet(k);
+        if (blob) return blob;
+        if (!exportTtsReady()) return null;
+        blob = await ttsFetch(text, v, 1, neuralKey());
+        ttsCachePut(k, blob);
+        return blob;
+    }
+
     // speak(text, rate?, onEnd?, opts?) — dispatches to the chosen engine.
     function speak(text, rate, onEnd, opts) {
         if (!text) { if (typeof onEnd === 'function') onEnd(); return; }
@@ -1844,6 +1861,8 @@
         // Helpers other modules can use for safe HTML rendering
         escHtml: escapeHtml,
         getPackVoices,          // v143: 课文播放锁定会话音色时要用
+        exportClip,             // v155: 导出音频兜底 (神经语音缓存 / 代理合成)
+        exportTtsReady,
         escAttr: escapeAttr,
         // Study-session lifecycle (suppresses auto-reload during playback)
         beginSession,

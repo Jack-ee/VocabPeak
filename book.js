@@ -295,7 +295,11 @@ window.Book = (function () {
         if (t.closest('#bk-hide')) { hide = !hide; shown = new Set(); render(); return; }
         if (t.closest('#bk-dic'))  { window.Daily?.start?.({ page: page }); return; }
         const ab = t.closest('#bk-audio');                     // v155: 导出这一页的听写 MP3
-        if (ab) { window.AudioExport?.exportPage?.(page, rowsOf(page), ab, headOf); return; }
+        if (ab) {
+            if (window.AudioExport) window.AudioExport.exportPage(page, rowsOf(page), ab, headOf);
+            else window.App?.showToast?.('导出模块没加载 (audio-export.js): 确认已上传到网站, 再刷新页面', 5000);
+            return;
+        }
         if (t.closest('#bk-sh-x') || t === root.querySelector('#bk-sheet-ov')) { closeSheet(); return; }
         if (t.closest('#bk-sh-prev')) { stepSheet(-1); return; }
         if (t.closest('#bk-sh-next')) { stepSheet(1); return; }

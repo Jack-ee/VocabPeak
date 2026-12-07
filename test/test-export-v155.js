@@ -2,7 +2,8 @@
 //   • MP3 拼接 (Node, 用 ffmpeg 生成片段): 剥 ID3 / Xing 头、静音帧停顿、ffmpeg 无错解码、时长对得上
 //   • AI 短文阅读页「🎧 导出音频」: 下载一个 MP3, 句子按朗读者从音频包取, 缺的句子跳过并提示
 //   • 默写本「🎧 导出音频」: 每个词两遍 + 留白, 文件名带页码与序号
-//   • 没装音频包时只提示, 不下载
+//   • 没装音频包时只提示 (留在工具条下方), 不下载; 配了 TTS 代理则在线合成兜底, 第二次用缓存
+//   • audio-export.js 没部署时按钮给出提示, 不是没反应
 //   • 「🖨 打印」: 打印稿含标题、全部段落、目标词加粗、词表; 打印媒体下只显示打印稿;
 //     译文开着时附段译
 // 需要 playwright 与 ffmpeg, 缺任一则跳过。运行: node test/test-export-v155.js
@@ -66,13 +67,25 @@ sec('MP3 拼接');
     const s = A.silentFrame(fa[0].head);
     ok(s.bytes.length === 144 && Math.abs(s.ms - 24) < 0.01, '静音帧 144 字节 = 24 ms', s.bytes.length + ' / ' + s.ms);
     ok(A.concat([{ gap: 500 }]).bytes.length === 0, '没有片段时输出为空');
+    const C44 = (() => { const o = path.join(TMP, 'c44.mp3');
+        spawnSync('ffmpeg', ['-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'sine=f=500:d=0.5', '-ac', '1', '-ar', '44100', '-b:a', '64k', o]);
+        return fs.readFileSync(o); })();
+    const mix = A.concat([CLIP_A, { gap: 200 }, C44]);
+    ok(mix.clips === 1 && probe(mix.bytes).errors === '', '采样率不同的片段不拼进去 (免得变调)', mix.clips);
     ok(A.safeName('S0001 a/b:c?# 中文') === 'S0001 a b c', '文件名去掉非法字符与非 ASCII', A.safeName('S0001 a/b:c?'));
 }
 
 // ─── 真浏览器 ──────────────────────────────────────────────
 const MIME = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css',
                '.json': 'application/json', '.png': 'image/png' };
+let ttsHits = 0;
 const srv = http.createServer((req, res) => {
+    if (req.url.split('?')[0] === '/tts') {             // 假 TTS 代理: 返回一个 24 kHz 片段
+        ttsHits++;
+        req.resume();
+        res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Access-Control-Allow-Origin': '*' });
+        return res.end(CLIP_A);
+    }
     const rel = decodeURIComponent(req.url.split('?')[0]).replace(/\/$/, '/index.html');
     const p   = path.join(H.DIR, path.normalize(rel));
     if (!p.startsWith(H.DIR)) { res.writeHead(403); return res.end(); }
@@ -112,6 +125,7 @@ async function fresh(browser, base, pack) {
     const page = await ctx.newPage();
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
+    if (process.env.DBG) page.on('console', m => console.log('   [page]', m.text().slice(0, 200)));
     page.on('dialog', d => d.accept());
     await page.route(/^https?:\/\/(?!localhost|127\.0\.0\.1)/, r => r.abort());
     await page.goto(base + '/__seed__', { waitUntil: 'load' });
@@ -175,6 +189,45 @@ srv.listen(0, async () => {
             const t = await page.evaluate(() => [...document.querySelectorAll('#toast-container .toast')].map(e => e.textContent).join(' | '));
             ok(!got, '不下载');
             ok(/下载音频包/.test(t || ''), '提示先下载音频包', t);
+            const note = await page.evaluate(() => { const n = document.querySelector('.ls-read-bar + .ax-note'); return n ? n.textContent : ''; });
+            ok(/下载音频包/.test(note), '原因留在工具条下方, 不只是 toast', note);
+            await ctx.close();
+        }
+
+        sec('没装音频包但配了 TTS 代理: 在线合成兜底');
+        {
+            const { ctx, page, errors } = await fresh(browser, base, null);
+            await page.evaluate((u) => DB.setPref('tts_proxy_url', u), base + '/tts');
+            await page.click('.nav-tab[data-nav="lessons"]');
+            await page.evaluate(() => Lessons.open('S0001', 'read'));
+            await page.waitForSelector('#ls-export-audio');
+            ttsHits = 0;
+            const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 60000 }), page.click('#ls-export-audio')]);
+            const f  = await readDownload(dl);
+            const pr = probe(f.buf);
+            ok(ttsHits === S1_SENTS.length, '每句合成一次', ttsHits + '/' + S1_SENTS.length);
+            ok(pr.errors === '' && pr.dur > S1_SENTS.length * 0.85, '导出完整 MP3', pr.dur);
+            const note = await page.evaluate(() => document.querySelector('.ax-note')?.textContent || '');
+            ok(/在线合成/.test(note), '说明哪些是在线合成的', note);
+            // 第二次导出走神经语音缓存, 不再请求
+            ttsHits = 0;
+            await Promise.all([page.waitForEvent('download', { timeout: 60000 }), page.click('#ls-export-audio')]);
+            ok(ttsHits === 0, '再导出用缓存, 不重复合成', ttsHits);
+            ok(!errors.length, '无页面错误', errors.join(' | '));
+            await ctx.close();
+        }
+
+        sec('导出模块没加载时说清楚');
+        {
+            const { ctx, page } = await fresh(browser, base, null);
+            await page.evaluate(() => { delete window.AudioExport; });
+            await page.click('.nav-tab[data-nav="lessons"]');
+            await page.evaluate(() => Lessons.open('S0001', 'read'));
+            await page.waitForSelector('#ls-export-audio');
+            await page.click('#ls-export-audio');
+            await page.waitForTimeout(300);
+            const t = await page.evaluate(() => [...document.querySelectorAll('#toast-container .toast')].map(e => e.textContent).join(' | '));
+            ok(/audio-export\.js/.test(t), '提示 audio-export.js 没加载', t);
             await ctx.close();
         }
 

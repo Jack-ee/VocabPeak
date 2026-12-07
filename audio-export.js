@@ -4,6 +4,8 @@
 // 把音频包里已下载的片段拼成一个 MP3 文件, 拷到孩子的手机 / 播放器上离线听。
 //   • AI 短文 / 课文: 整篇按句拼接, 句间短停顿、段间长停顿 (短文用固定朗读者)
 //   • 默写本一页: 每个词读两遍, 后面留出写的时间 (听写用)
+//   • 音频包里没有的 (没下载 / 不是最新), 用神经语音缓存或经 TTS 代理现合成兜底;
+//     结果写在工具条下方一行, 不只是一闪而过的 toast
 // 为什么不录系统 TTS: 浏览器的 speechSynthesis 不能输出到文件, 只能播。
 // 音频包片段由生成器统一转成 24 kHz 单声道 48 kbps CBR、无 ID3 / Xing 头, 所以
 // 帧可以直接首尾相接; 停顿用同一帧头的「静音帧」(侧信息全 0, 解码为无声) 补齐,
@@ -80,6 +82,7 @@ window.AudioExport = (function () {
         const ref   = items.find(x => x.fr && x.fr.length);
         if (!ref) return { bytes: new Uint8Array(0), seconds: 0, clips: 0 };
         const sil   = silentFrame(ref.fr[0].head);
+        const rate  = ref.fr[0].rate;
         const chunks = [];
         let   total  = 0;
         let   secs   = 0;
@@ -91,7 +94,7 @@ window.AudioExport = (function () {
                 secs += n * sil.ms / 1000;
                 return;
             }
-            if (!x.fr.length) return;
+            if (!x.fr.length || x.fr[0].rate !== rate) return;    // 采样率不同的片段拼进去会变调, 跳过
             const b = x.src instanceof Uint8Array ? x.src : new Uint8Array(x.src);
             clips++;
             x.fr.forEach(f => {
@@ -132,15 +135,31 @@ window.AudioExport = (function () {
         return new Uint8Array(await new Response(b).arrayBuffer());
     }
 
-    /** Builds an MP3 from a script of {text, voices, alt} and {gap} items; returns {bytes, seconds, missing}. */
-    async function build(script) {
+    /** Builds an MP3 from a script of {text, voices, alt} and {gap} items; returns {bytes, seconds, missing, synth}. */
+    async function build(script, onProgress) {
         const state   = { voice: '' };
         const parts   = [];
         const missing = [];
+        const total   = script.filter(it => it.text).length;
+        const fb      = { ok: !!(window.App && window.App.exportClip), dead: false, n: 0, err: '' };
+        let   done    = 0;
         for (const it of script) {
             if (it.gap != null) { parts.push({ gap: it.gap }); continue; }
             let blob = await clipFor(it.text, it.voices, state);
             if (!blob && it.alt && it.alt !== it.text) blob = await clipFor(it.alt, it.voices, state);
+            // 音频包里没有: 神经语音缓存 / 经 TTS 代理现合成 (同一朗读者); 一次合成失败就不再试
+            if (!blob && fb.ok && !fb.dead) {
+                try {
+                    blob = await window.App.exportClip(it.text, (it.voices || [])[0] || state.voice);
+                    if (blob) fb.n++;
+                } catch (e) {
+                    fb.dead = true;
+                    fb.err  = (e && e.message) || String(e);
+                    console.warn('[AudioExport] 合成兜底失败, 不再尝试:', fb.err);
+                }
+            }
+            done++;
+            if (typeof onProgress === 'function') onProgress(done, total);
             if (!blob) { missing.push(it.text); parts.push(null); continue; }
             parts.push(await blobBytes(blob));
         }
@@ -152,7 +171,7 @@ window.AudioExport = (function () {
             kept.push(p);
         });
         const r = concat(kept);
-        return { bytes: r.bytes, seconds: r.seconds, clips: r.clips, missing: missing };
+        return { bytes: r.bytes, seconds: r.seconds, clips: r.clips, missing: missing, synth: fb.n, synthErr: fb.err };
     }
 
     // ─── 版式 ───────────────────────────────────────────────
@@ -214,34 +233,51 @@ window.AudioExport = (function () {
     }
     function toast(msg, ms) { window.App?.showToast?.(msg, ms); }
 
-    // 导出流程: 按钮转「导出中…」, 结束后恢复; 缺片段时说清楚
+    // 结果写在工具条下方一行 (toast 一闪就没, 孩子家长容易错过), 同时也 toast
+    function notify(btn, msg, bad) {
+        toast(msg, 5000);
+        const bar = btn && btn.closest && btn.closest('.ls-read-bar, .bk-top');
+        if (!bar) return;
+        let el = bar.nextElementSibling;
+        if (!el || !el.classList.contains('ax-note')) {
+            el = document.createElement('div');
+            el.className = 'ax-note';
+            bar.parentNode.insertBefore(el, bar.nextSibling);
+        }
+        el.classList.toggle('ax-bad', !!bad);
+        el.textContent = msg;
+    }
+
+    // 导出流程: 按钮显示进度, 结束后恢复; 没音频、缺片段时说清楚怎么办
     let busy = false;
     async function run(btn, script, name) {
         if (busy) return null;
-        if (!window.TTSPack || !(await window.TTSPack.status?.())) {
-            toast('还没下载音频包: 先到 设置 → 语音 点「下载音频包」, 再导出', 4500);
-            return null;
-        }
         busy = true;
         const label = btn ? btn.innerHTML : '';
         if (btn) { btn.disabled = true; btn.textContent = '导出中…'; }
         try {
-            const r = await build(script);
+            const st = window.TTSPack && window.TTSPack.status ? await window.TTSPack.status() : null;
+            const r  = await build(script, (k, n) => { if (btn) btn.textContent = '导出中 ' + k + '/' + n; });
             if (!r.clips) {
-                toast('音频包里没有这些内容的录音, 先到 设置 → 语音 更新音频包', 4500);
+                const why = !st
+                    ? '这台设备还没下载音频包, 导出不了。到 设置 → 语音 点「下载音频包」(需要先填 TTS 代理地址), 下完再点「导出音频」。'
+                    : '音频包里没有这些内容的录音 (可能音频包不是最新)。到 设置 → 语音 再点一次「下载音频包」更新后重试。';
+                notify(btn, why + (r.synthErr ? ' 在线合成也失败了: ' + r.synthErr : ''), true);
                 return r;
             }
             const file = save(r.bytes, name);
             const kb   = r.bytes.length / 1024;
             const size = kb >= 1024 ? (kb / 1024).toFixed(1) + ' MB' : Math.round(kb) + ' KB';
-            toast('已导出 ' + file + ' (' + mmss(r.seconds) + ', ' + size + ')'
-                + (r.missing.length ? '; ' + r.missing.length + ' 处音频包里没有, 已跳过' : ''), 4500);
+            let   msg  = '已导出 ' + file + ' (' + mmss(r.seconds) + ', ' + size + '), 在浏览器的下载里。';
+            if (r.synth)          msg += ' 其中 ' + r.synth + ' 处音频包里没有, 已在线合成。';
+            if (r.missing.length) msg += ' ' + r.missing.length + ' 处没有录音, 已跳过 (更新音频包后再导出可补齐)。';
+            notify(btn, msg, false);
             if (r.missing.length) console.log('[AudioExport] 缺片段:', r.missing);
             r.file = file;
             return r;
         } catch (e) {
             console.error('[AudioExport] 导出失败', e);
-            toast('导出失败: ' + (e && e.message || e));
+            notify(btn, '导出失败: ' + (e && e.message || e), true);
             return null;
         } finally {
             busy = false;

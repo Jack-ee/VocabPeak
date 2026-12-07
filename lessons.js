@@ -3001,7 +3001,12 @@ window.Lessons = (function () {
             return;
         }
         const expBtn = t.closest('#ls-export-audio');
-        if (expBtn) { stopPlay(); window.AudioExport?.exportLesson?.(curLesson, expBtn); return; }   // v155
+        if (expBtn) {                                                                                // v155
+            stopPlay();
+            if (window.AudioExport) window.AudioExport.exportLesson(curLesson, expBtn);
+            else toast('导出模块没加载 (audio-export.js): 确认已上传到网站, 再刷新页面');
+            return;
+        }
         if (t.closest('#ls-print')) { printLesson(curLesson); return; }                              // v155
         if (t.closest('#ls-sheet-close')) { closeWordSheet(); return; }
         if (t.closest('#ls-lookup-add'))  { addLookupToNotebook(); closeWordSheet(); return; }
