@@ -39,6 +39,20 @@ targets but are dictated when the child practises a whole book page. Own
 shards keep the existing w-/s- shards byte-identical, so a device only
 downloads the new ones (about 10 MB). No export from the app is needed.
 
+CHINESE MEANINGS (v158)
+-----------------------
+The app's "listen" export of a dictation-book page reads each word twice and
+then its Chinese meaning. Browsers cannot record their own Chinese voice, so
+the meanings are synthesised here, ONCE each, in the first configured voice
+with Mandarin instructions, from book-3500.js (column 4). A meaning is
+tidied for speech by zh_speech(), which must stay identical to zhSpeech() in
+audio-export.js (test/test-export-v155.js checks every row): part-of-speech
+tags and bracketed notes dropped, at most three senses. Clips go into their
+own "z-NNN" shards (ten book pages each, about 3 MB), so the other shards stay
+byte-identical. BOOK_ZH_PAGES (default "1-12", a trial tenth of the book) or
+the env PACK_BOOK_PAGES picks the pages; "all" covers the whole book.
+PACK_BOOK=none switches this off.
+
 SLIMMING (v148)
 ---------------
 OpenAI returns 128 kbps MP3 with about 1.5 s of trailing silence on a single
@@ -192,6 +206,18 @@ STORY_INSTRUCTIONS = (
     "speaker without acting it out."
 )
 
+# Chinese meanings of dictation-book words (the app's "listen" export).
+ZH_INSTRUCTIONS = (
+    "用标准普通话清晰自然地朗读这段中文词义, 语速适中, 像老师给学生报词义; "
+    "只读给出的文字, 不要加任何别的内容。"
+)
+ZH_PAGES_PER_SHARD = 10
+# Which dictation-book pages get Chinese meanings. Trial (2026-12): the first
+# tenth of the book, pages 1-12 (A ...). To cover the whole book change this
+# to "all" (or e.g. "1-60"), or set PACK_BOOK_PAGES in the workflow env; the
+# next build only synthesises the new pages, existing clips stay as they are.
+BOOK_ZH_PAGES = "1-12"
+
 # Slimming. ENC_TAG names the encoding recipe; changing any of the three
 # settings must change the tag, so the next run converts every clip again.
 ENC_BITRATE      = "48k"
@@ -214,6 +240,8 @@ WORDLIST    = os.environ.get("PACK_WORDLIST") or os.path.join(SCRIPT_DIR, "wordl
 STORIES_DIR = os.environ.get("PACK_STORIES_DIR") or os.path.join(ROOT_DIR, "stories")
 # "none" switches the dictation book off (tests); unset reads the repo copy
 LEXICON     = os.environ.get("PACK_LEXICON") or os.path.join(ROOT_DIR, "lexicon-3500.js")
+BOOK        = os.environ.get("PACK_BOOK") or os.path.join(ROOT_DIR, "book-3500.js")
+BOOK_PAGES  = os.environ.get("PACK_BOOK_PAGES") or BOOK_ZH_PAGES
 DIST_DIR    = os.environ.get("PACK_DIST_DIR") or os.path.join(SCRIPT_DIR, "dist")
 PREV_DIR    = os.environ.get("PACK_PREV_DIR", "").strip()
 FAKE_TTS    = os.environ.get("PACK_FAKE_TTS", "") == "1"
@@ -451,6 +479,71 @@ def read_lexicon(path):
     return out
 
 
+# --- Chinese meanings (v158) ---------------------------------------------
+
+_ZH_BRACKET = re.compile(r"[（(][^）)]*[）)]")
+_ZH_POS     = re.compile(r"(?:[a-z]+\.\s*)+", re.I | re.A)
+_ZH_SPLIT   = re.compile(r"[；;，,、\s]+")
+_ZH_TAIL    = re.compile(r"[…\.。]+$")
+_CJK        = re.compile(r"[\u4e00-\u9fff]")
+
+
+def zh_speech(zh):
+    """A book meaning tidied for speech. MUST match zhSpeech() in
+    audio-export.js: drop bracketed notes and part-of-speech tags, split
+    into senses, keep the first three distinct ones that contain Chinese."""
+    t = _ZH_BRACKET.sub("", str(zh or ""))
+    t = _ZH_POS.sub(" ", t)
+    t = t.replace("&", "；").replace("＆", "；")
+    seen = []
+    for x in _ZH_SPLIT.split(t):
+        x = _ZH_TAIL.sub("", x).strip()
+        if x and _CJK.search(x) and x not in seen:
+            seen.append(x)
+    return "，".join(seen[:3])
+
+
+def book_page_range(spec):
+    """(lo, hi) from "1-12" / "all" / "" (all)."""
+    nums = [int(x) for x in re.findall(r"\d+", str(spec or ""))]
+    if not nums or str(spec).strip().lower() == "all":
+        return (1, 10 ** 6)
+    return (min(nums), max(nums)) if len(nums) > 1 else (nums[0], nums[0])
+
+
+def read_book(path, page_spec="all"):
+    """Chinese meanings of the dictation book (book-3500.js), in book order,
+    as [(text, page)], each distinct text once (its first page), only for
+    pages inside page_spec (BOOK_ZH_PAGES)."""
+    lo, hi = book_page_range(page_spec)
+    if not path or path == "none" or not os.path.exists(path):
+        return []
+    txt = open(path, encoding="utf-8").read()
+    m   = re.search(r"HSV_BOOK\s*=\s*(\{.*\})\s*;\s*$", txt, re.S)
+    if not m:
+        print("[book] ! %s: no HSV_BOOK object found; skipped" % path)
+        return []
+    book  = json.loads(m.group(1))
+    pages = book.get("pages") or [1]
+    out, seen = [], set()
+    for row in book.get("rows", []):
+        n, zh = row[0], (row[3] if len(row) > 3 else "")
+        text  = zh_speech(zh)
+        if not text or text in seen:
+            continue
+        pg = sum(1 for p in pages if p <= n) or 1
+        if not lo <= pg <= hi:
+            continue
+        seen.add(text)
+        out.append((text, pg))
+    return out
+
+
+def shard_for_zh(page):
+    """Chinese meanings: ten book pages per shard, z-001 (pages 1-10), z-011 ..."""
+    return "z-%03d" % ((max(1, int(page)) - 1) // ZH_PAGES_PER_SHARD * ZH_PAGES_PER_SHARD + 1)
+
+
 # --- Shard assignment ------------------------------------------------------
 
 def shard_for_block(label, entry):
@@ -494,7 +587,7 @@ def voices_for(entry, voices):
     return voices[:max(1, LONG_ENTRY_VOICES)]
 
 
-def plan_clips(blocks, stories, voices, lexicon=None):
+def plan_clips(blocks, stories, voices, lexicon=None, book=None):
     """Every clip the pack should hold.
 
     Returns {(text, voice): {"shard", "kind", "block"}} in a stable order.
@@ -530,6 +623,9 @@ def plan_clips(blocks, stories, voices, lexicon=None):
             continue
         planned.add(t)
         plan.setdefault((t, voices[0]), {"shard": shard_for_lexicon(t), "kind": "word", "block": None})
+    # v158: Chinese meanings for the "listen" export, once, in the first voice
+    for t, pg in (book or []):
+        plan.setdefault((t, voices[0]), {"shard": shard_for_zh(pg), "kind": "zh", "block": None})
     return plan
 
 
@@ -918,11 +1014,11 @@ def synth_clip(text, voice, api_key, model, kind):
     The last attempt for a bare word adds a full stop, which nudges the
     model into a complete citation reading. Returns (bytes, enc) or None.
     """
-    instructions = STORY_INSTRUCTIONS if kind == "story" else TTS_INSTRUCTIONS
+    instructions = {"story": STORY_INSTRUCTIONS, "zh": ZH_INSTRUCTIONS}.get(kind, TTS_INSTRUCTIONS)
     for attempt in range(SYNTH_ATTEMPTS):
         say = text
-        if attempt == SYNTH_ATTEMPTS - 1 and not re.search(r"[.!?\"')]$", text):
-            say = text + "."
+        if attempt == SYNTH_ATTEMPTS - 1 and not re.search(r"[.!?\"')。]$", text):
+            say = text + ("。" if kind == "zh" else ".")
         audio = synthesize(say, voice, api_key, model, instructions)
         if audio is None:
             return None
@@ -1075,7 +1171,8 @@ def run_build(dry_run=False, limit=0, cli_range=None):
     voices  = cfg.get("voices") or VOICES
     stories = read_stories(STORIES_DIR)
     lexicon = read_lexicon(LEXICON)
-    plan    = plan_clips(blocks, stories, voices, lexicon)
+    book    = read_book(BOOK, BOOK_PAGES)
+    plan    = plan_clips(blocks, stories, voices, lexicon, book)
     # The index lists every voice a clip can be in, narrators included, so
     # the app's per-word voice lookup finds passage audio too.
     all_voices = list(voices) + sorted({v for _, v in plan} - set(voices))
@@ -1089,6 +1186,7 @@ def run_build(dry_run=False, limit=0, cli_range=None):
     n_lex = sum(1 for p in plan.values() if p["shard"].startswith("k-"))
     print("[lexicon] %d dictation-book word(s), %d not covered elsewhere (1 voice) in %s"
           % (len(lexicon), n_lex, LEXICON))
+    print("[book] %d Chinese meaning(s), pages %s (1 voice, z- shards) in %s" % (len(book), BOOK_PAGES, BOOK))
     print("[voices] %s  (%s)" % (", ".join(voices),
           "from word list" if cfg.get("voices") else "default"))
     print("[plan] %d clip(s) wanted in %d shard(s)"
@@ -1274,6 +1372,10 @@ def run_selftest():
     assert shard_for_story("S0001") == "s-0001" and shard_for_story("S0010") == "s-0001"
     assert shard_for_story("S0011") == "s-0011"
     assert shard_for_lexicon("advertisement") == "k-a" and shard_for_lexicon("3d") == "k-0"
+    assert book_page_range("1-12") == (1, 12) and book_page_range("all")[0] == 1 and book_page_range("") == (1, 10 ** 6)
+    assert shard_for_zh(1) == "z-001" and shard_for_zh(10) == "z-001" and shard_for_zh(11) == "z-011"
+    assert zh_speech("n.&v.隆隆声；激增&发出隆隆声，激增") == "隆隆声，激增，发出隆隆声"
+    assert zh_speech("a.（对人，事）厌倦的，烦闷的") == "厌倦的，烦闷的" and zh_speech("abc") == ""
     _p = plan_clips([{"label": "apple", "index": 1, "entries": ["apple"]}], [], ["ash", "nova"],
                     ["apple", "lemonade", "lemonade"])
     assert ("apple", "ash") in _p and _p[("apple", "ash")]["shard"] == "w-a"      # word list wins

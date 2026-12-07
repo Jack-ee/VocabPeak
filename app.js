@@ -469,7 +469,8 @@
     // TTS 代理现合成 (同一朗读者音色)。没配代理或离线时返回 null; 合成失败抛错。
     function exportTtsReady() {
         const proxy = (window.DB?.getPref?.('tts_proxy_url', '') || '').trim();
-        return !!proxy && navigator.onLine !== false;
+        // Worker 不存密钥, 由浏览器带上自己的 OpenAI 密钥 —— 没密钥时请求必然 401
+        return !!proxy && !!neuralKey() && navigator.onLine !== false;
     }
     // opts.instructions: 朗读要求 (gpt-4o-mini-tts 不理 speed, 慢速 / 中文靠这个);
     // opts.tag 进缓存键, 同一文本的慢速版、中文版与普通版分开缓存。

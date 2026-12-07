@@ -88,7 +88,8 @@ open(os.path.join(prev, 'vocabpeak-audio-pack.empack'), 'wb').write(legacy_pack(
 
 def run(dist, prev_dir, extra=None, env_extra=None):
     env = dict(os.environ, PACK_WORDLIST=wl, PACK_STORIES_DIR=sto, PACK_DIST_DIR=dist,
-               PACK_PREV_DIR=prev_dir, PACK_FAKE_TTS='1', GITHUB_REPOSITORY='', PACK_LEXICON='none')
+               PACK_PREV_DIR=prev_dir, PACK_FAKE_TTS='1', GITHUB_REPOSITORY='', PACK_LEXICON='none',
+               PACK_BOOK='none')
     env.update(env_extra or {})
     env.pop('OPENAI_API_KEY', None)
     r = subprocess.run([sys.executable, '-I', GEN] + (extra or []), env=env, capture_output=True, text=True)
@@ -248,6 +249,41 @@ r   = run(d11, d10, env_extra={'PACK_LEXICON': lex})
 check(r.returncode == 0 and '0 to synthesise' in r.stdout, '再跑一次: 不重复合成')
 r   = run(os.path.join(tmp, 'd12'), d10)
 check(r.returncode == 0, '关掉默写本 (PACK_LEXICON=none) 时少掉的 2 个片段在删减保护线内')
+
+# %% v158 默写本中文释义: 听记版导出用, 单音色进自己的 z- 分片
+print('默写本中文释义 (v158)')
+book = os.path.join(tmp, 'book-3500.js')
+open(book, 'w', encoding='utf-8').write('// test\nwindow.HSV_BOOK = ' + json.dumps({'pages': [1, 33, 65], 'rows': [
+    [2, 'abandon', '', 'v.抛弃，舍弃，放弃'],
+    [40, 'boom', '', 'n.&v.隆隆声；激增&发出隆隆声，激增'],
+    [41, 'bookshop', '', 'n.书店'],
+    [42, 'bookstore', '', 'n.书店'],                 # 同样的释义只合成一次
+    [70, 'bored', '', 'a.（对人，事）厌倦的，烦闷的'],
+    [71, 'x', '', 'abbr.']]}, ensure_ascii=False) + ';\n')   # 没有中文: 跳过
+d13 = os.path.join(tmp, 'd13')
+r   = run(d13, d11, env_extra={'PACK_LEXICON': lex, 'PACK_BOOK': book, 'PACK_BOOK_PAGES': 'all'})
+check(r.returncode == 0 and '[book] 4 Chinese meaning(s)' in r.stdout, '4 条不同的中文释义', r.stdout[-600:])
+idx13, clips13 = read_shards(d13)
+zh = {k: v for k, v in clips13.items() if v['shard'].startswith('z-')}
+check(set(k[0] for k in zh) == {'抛弃，舍弃，放弃', '隆隆声，激增，发出隆隆声', '书店', '厌倦的，烦闷的'},
+      '释义去掉词性与括号, 最多三个义项', sorted(k[0] for k in zh))
+check(all(k[1] == 'ash' for k in zh), '只合成第一个音色')
+check(clips13[('书店', 'ash')]['shard'] == 'z-001' and clips13[('厌倦的，烦闷的', 'ash')]['shard'] == 'z-001',
+      '按页分片: 第 1–10 页 → z-001')
+f11 = {sh['id']: sh['file'] for sh in json.load(open(os.path.join(d11, 'vocabpeak-audio-pack.index.json')))['shards']}
+f13 = {sh['id']: sh['file'] for sh in idx13['shards']}
+check(all(f13.get(k) == v for k, v in f11.items()) and set(f13) - set(f11) == {'z-001'},
+      '原有分片逐字不变, 只多出 z-001', sorted(set(f13) - set(f11)))
+r   = run(os.path.join(tmp, 'd14'), d13, env_extra={'PACK_LEXICON': lex, 'PACK_BOOK': book, 'PACK_BOOK_PAGES': 'all'})
+check(r.returncode == 0 and '0 to synthesise' in r.stdout, '再跑一次: 不重复合成')
+# 试用: 只做第 1 页 (默认 BOOK_ZH_PAGES 是 1-12); 之后放开到全部, 只补新页
+d15 = os.path.join(tmp, 'd15')
+r   = run(d15, d11, env_extra={'PACK_LEXICON': lex, 'PACK_BOOK': book, 'PACK_BOOK_PAGES': '1-1'})
+_, clips15 = read_shards(d15)
+zh15 = sorted(k[0] for k, v in clips15.items() if v['shard'].startswith('z-'))
+check(r.returncode == 0 and zh15 == ['抛弃，舍弃，放弃'], '限定页码: 只合成第 1 页的中文', zh15)
+r   = run(os.path.join(tmp, 'd16'), d15, env_extra={'PACK_LEXICON': lex, 'PACK_BOOK': book, 'PACK_BOOK_PAGES': 'all'})
+check(r.returncode == 0 and '3 to synthesise' in r.stdout, '放开到全部: 只补其余 3 条', r.stdout[-300:])
 
 shutil.rmtree(tmp, ignore_errors=True)
 print('\n通过 %d 项, 失败 %d 项' % (ok, bad))

@@ -149,7 +149,7 @@ window.Book = (function () {
                         <span class="bk-audio-wrap">
                             <button class="bk-btn" id="bk-audio" title="把这一页导出成 MP3, 拷到别的设备听">\u{1F3A7} 导出音频</button>
                             <span class="bk-audio-menu" id="bk-audio-menu" hidden>
-                                <button data-axmode="listen"><b>\u{1F442} 听记版</b><small>英文读两遍 + 中文释义, 节奏快, 平时听</small></button>
+                                <button data-axmode="listen"><b>\u{1F442} 听记版</b><small>英文读两遍 + 中文释义, 节奏快, 平时听</small><small class="bk-zh-state" id="bk-zh-state">正在检查中文释义…</small></button>
                                 <button data-axmode="write"><b>\u270D\uFE0F 默写版</b><small>慢速读两遍, 留 5 秒写, 听写用</small></button>
                                 <button data-axmode="both"><b>两个都导出</b><small>下载两个 MP3</small></button>
                             </span>
@@ -170,6 +170,18 @@ window.Book = (function () {
             const el = root.querySelector('.bk-row.hl');
             if (el) setTimeout(() => { try { el.scrollIntoView({ block: 'center' }); } catch (e) {} }, 0);
         }
+    }
+
+    // v158: 打开导出菜单时先查这台设备能不能读出中文释义 (音频包 z- 分片 / 在线合成)
+    async function checkZh() {
+        const el = root.querySelector('#bk-zh-state');
+        if (!el || !window.AudioExport?.zhStatus) return;
+        const st = await window.AudioExport.zhStatus(rowsOf(page));
+        if (!root.contains(el)) return;
+        el.classList.toggle('bad', !st.ok);
+        el.textContent = st.pack ? '\u2713 中文释义: 音频包里有'
+                       : st.online ? '\u2713 中文释义: 在线合成 (需联网)'
+                       : '\u26A0 这台设备读不出中文, 只会导出英文。' + st.howto;
     }
 
     // ─── 查找 ───────────────────────────────────────────────
@@ -305,7 +317,12 @@ window.Book = (function () {
         // v155/v156: 导出这一页的 MP3 —— 先选版式 (听记版 / 默写版 / 两个都要)
         const menu = root.querySelector('#bk-audio-menu');
         const ab   = t.closest('#bk-audio');
-        if (ab) { if (menu) menu.hidden = !menu.hidden; return; }
+        if (ab) {
+            if (!menu) return;
+            menu.hidden = !menu.hidden;
+            if (!menu.hidden) checkZh();
+            return;
+        }
         const pick = t.closest('[data-axmode]');
         if (pick) {
             if (menu) menu.hidden = true;

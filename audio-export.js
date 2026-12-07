@@ -6,6 +6,8 @@
 //   • 默写本一页两种版式 (v156): 听记版 = 英 · 英 · 中文释义, 节奏紧凑, 平时听;
 //     默写版 = 慢速读两遍, 后面留 5 秒写。中文和慢速发音音频包里没有, 经 TTS
 //     代理在线合成 (gpt-4o-mini-tts 不理 speed 参数, 慢速靠 instructions), 合成过的缓存在本机
+//   • v158: 中文释义随音频包发布 (生成器 z- 分片, 释义整理规则 zhSpeech 与生成器 zh_speech
+//     逐行一致), 不再依赖在线合成; 选版式菜单里先告诉你这台设备能不能读出中文
 //   • 音频包里没有的 (没下载 / 不是最新), 用神经语音缓存或经 TTS 代理现合成兜底;
 //     结果写在工具条下方一行, 不只是一闪而过的 toast
 // 为什么不录系统 TTS: 浏览器的 speechSynthesis 不能输出到文件, 只能播。
@@ -246,7 +248,7 @@ window.AudioExport = (function () {
                 script.push({ text: w, alt: alt, voices: voices });
                 if (zh) {
                     script.push({ gap: g.zh });
-                    script.push({ text: zh, voices: voices, online: 'only', zh: true, tts: TTS_ZH });
+                    script.push({ text: zh, voices: voices, zh: true, tts: TTS_ZH });   // v158: 音频包 z- 分片优先, 再在线
                 }
                 script.push({ gap: g.next });
             } else {
@@ -323,7 +325,8 @@ window.AudioExport = (function () {
             if (r.synth)          msg += ' 其中 ' + r.synth + ' 处音频包里没有, 已在线合成。';
             const mEn  = r.missing.length - (r.missingZh || 0);
             if (mEn > 0)     msg += ' ' + mEn + ' 处没有录音, 已跳过 (更新音频包后再导出可补齐)。';
-            if (r.missingZh) msg += ' ' + r.missingZh + ' 个中文释义没读出来: 中文要经 TTS 代理在线合成, 到 设置 → 语音 填好代理地址再导出。';
+            if (r.missingZh) msg += ' ' + r.missingZh + ' 个中文释义没读出来: ' + ZH_HOWTO
+                + (r.synthErr ? ' (在线合成失败: ' + r.synthErr + ')' : '');
             notify(btn, msg, false);
             if (r.missing.length) console.log('[AudioExport] 缺片段:', r.missing);
             r.file = file;
@@ -343,6 +346,23 @@ window.AudioExport = (function () {
         const voices = window.App?.getPackVoices?.() || [];
         const name   = (lesson.id ? lesson.id + ' ' : '') + (lesson.title || '');
         return run(btn, storyScript(lesson, voices), name);
+    }
+
+    // 页码范围与生成器 BOOK_ZH_PAGES 一致 (试用); 放开到全部后改这里的文字
+    const ZH_HOWTO = '中文释义随音频包发布, 目前试用只有默写本第 1–12 页; 这几页读不出就到 设置 → 语音 点「下载音频包」更新。其他页要等音频包放开到全部, 或在 设置 → 语音 填 OpenAI 密钥和 TTS 代理在线合成。';
+
+    /** Checks whether Chinese meanings for these rows can be exported: {pack, online, ok}. */
+    async function zhStatus(rows) {
+        const P      = window.TTSPack;
+        const sample = (rows || []).map(r => zhSpeech(r[3])).filter(Boolean).slice(0, 3);
+        let   pack   = false;
+        if (P && P.getCachedVoices) {
+            for (const t of sample) {
+                if (((await P.getCachedVoices(t)) || []).length) { pack = true; break; }
+            }
+        }
+        const online = !!(window.App && window.App.exportTtsReady && window.App.exportTtsReady());
+        return { pack: pack, online: online, ok: pack || online, howto: ZH_HOWTO };
     }
 
     /** Exports one dictation-book page; mode 'listen' (word, word, Chinese) or 'write' (slow, with writing pauses). */
@@ -366,5 +386,6 @@ window.AudioExport = (function () {
         silentFrame : silentFrame,
         safeName    : safeName,
         zhSpeech    : zhSpeech,
+        zhStatus    : zhStatus,
     };
 })();

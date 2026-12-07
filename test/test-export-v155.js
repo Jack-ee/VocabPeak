@@ -75,6 +75,32 @@ sec('MP3 拼接');
     ok(A.safeName('S0001 a/b:c?# 中文') === 'S0001 a b c', '文件名去掉非法字符与非 ASCII', A.safeName('S0001 a/b:c?'));
 }
 
+// ─── 中文释义整理: 应用 zhSpeech 与生成器 zh_speech 逐行一致 (v158) ─────
+sec('中文释义整理与生成器一致');
+{
+    const win = {};
+    new Function('window', fs.readFileSync(path.join(H.DIR, 'audio-export.js'), 'utf8'))(win);
+    const src  = fs.readFileSync(path.join(H.DIR, 'book-3500.js'), 'utf8');
+    const book = JSON.parse(src.slice(src.indexOf('{'), src.lastIndexOf('}') + 1));
+    const js   = book.rows.map(r => win.AudioExport.zhSpeech(r[3]));
+    const py   = spawnSync('python3', ['-I', '-c',
+        'import sys, json\n' +
+        'src = open(sys.argv[1], encoding="utf-8").read()\n' +
+        'i = src.index("_args = sys.argv[1:]")\n' +
+        'g = {"__name__": "gen", "__file__": sys.argv[1]}\n' +
+        'exec(compile(src[:i], "gen", "exec"), g)\n' +
+        'b = json.loads(open(sys.argv[2], encoding="utf-8").read().split("=", 1)[1].strip().rstrip(";"))\n' +
+        'print(json.dumps([g["zh_speech"](r[3]) for r in b["rows"]], ensure_ascii=False))',
+        path.join(H.DIR, 'tools/generate_audio_pack.py'), path.join(H.DIR, 'book-3500.js')], { encoding: 'utf8' });
+    if (py.status !== 0) ok(false, '跑生成器的 zh_speech', py.stderr.slice(-400));
+    else {
+        const pyList = JSON.parse(py.stdout);
+        const diff   = js.map((x, i) => x === pyList[i] ? null : [book.rows[i][3], x, pyList[i]]).filter(Boolean);
+        ok(js.length === book.rows.length && diff.length === 0, '全部 ' + js.length + ' 行一致', JSON.stringify(diff.slice(0, 3)));
+        ok(js.filter(Boolean).length > 3800, '几乎每行都有可读的中文', js.filter(Boolean).length);
+    }
+}
+
 // ─── 真浏览器 ──────────────────────────────────────────────
 const MIME = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css',
                '.json': 'application/json', '.png': 'image/png' };
@@ -203,7 +229,7 @@ srv.listen(0, async () => {
         sec('没装音频包但配了 TTS 代理: 在线合成兜底');
         {
             const { ctx, page, errors } = await fresh(browser, base, null);
-            await page.evaluate((u) => DB.setPref('tts_proxy_url', u), base + '/tts');
+            await page.evaluate((u) => { DB.setPref('tts_proxy_url', u); DB.setPref('tts_openai_key', 'sk-test'); }, base + '/tts');
             await page.click('.nav-tab[data-nav="lessons"]');
             await page.evaluate(() => Lessons.open('S0001', 'read'));
             await page.waitForSelector('#ls-export-audio');
@@ -278,7 +304,7 @@ srv.listen(0, async () => {
             ok(/中文释义没读出来/.test(note) && /代理/.test(note), '没配代理: 说明中文要配 TTS 代理', note);
 
             // 配了代理: 中文在线合成; 默写版慢速词也在线合成 (带 instructions)
-            await page.evaluate((u) => DB.setPref('tts_proxy_url', u), base + '/tts');
+            await page.evaluate((u) => { DB.setPref('tts_proxy_url', u); DB.setPref('tts_openai_key', 'sk-test'); }, base + '/tts');
             ttsHits = 0; ttsBodies.length = 0;
             await page.click('#bk-audio');
             const [dl3] = await Promise.all([page.waitForEvent('download', { timeout: 60000 }), page.click('[data-axmode="listen"]')]);
@@ -303,6 +329,50 @@ srv.listen(0, async () => {
             await page.click('[data-axmode="both"]');
             for (let i = 0; i < 100 && got.length < 2; i++) await page.waitForTimeout(200);
             ok(got.length === 2 && /listen/.test(got[0]) && /write/.test(got[1]), '两个都导出: 先听记版再默写版', JSON.stringify(got));
+            ok(!errors.length, '无页面错误', errors.join(' | '));
+            await ctx.close();
+        }
+
+        sec('中文释义在音频包里 (v158): 不配代理也能读出中文');
+        {
+            const book = await (async () => {
+                const ctx0 = await browser.newContext();
+                const p0   = await ctx0.newPage();
+                await p0.goto(base + '/__seed__');
+                await p0.addScriptTag({ path: path.join(H.DIR, 'book-3500.js') });
+                await p0.addScriptTag({ path: path.join(H.DIR, 'audio-export.js') });
+                const rows = await p0.evaluate(() => { const B = window.HSV_BOOK; return B.rows.filter(r => r[0] >= B.pages[1] && r[0] < B.pages[2])
+                    .map(r => r.concat([AudioExport.zhSpeech(r[3])])); });
+                await ctx0.close();
+                return rows;
+            })();
+            const a = Array.from(CLIP_A), b = Array.from(CLIP_B);
+            // 先只放英文: 菜单里提前警告中文读不出
+            const { ctx, page, errors } = await fresh(browser, base, book.map(r => ['ash|' + norm(r[1]), a]));
+            await page.evaluate(() => DB.setPref('book_page', '2'));
+            await page.click('.nav-tab[data-nav="book"]');
+            await page.waitForSelector('#bk-audio');
+            await page.click('#bk-audio');
+            await page.waitForTimeout(300);
+            let st = await page.textContent('#bk-zh-state');
+            ok(/读不出中文/.test(st) && /下载音频包/.test(st), '导出前就提示: 这台设备读不出中文, 怎么办', st);
+            await page.click('#bk-audio');
+            // 再放进中文片段 (生成器 z- 分片的样子: 第一个音色, 键 = 整理后的释义)
+            await seedPack(page, book.map(r => ['ash|' + norm(r[1]), a]).concat(
+                [...new Set(book.map(r => r[4]).filter(Boolean))].map(t => ['ash|' + norm(t), b])));
+            await page.click('#bk-audio');
+            await page.waitForTimeout(300);
+            st = await page.textContent('#bk-zh-state');
+            ok(/音频包里有/.test(st), '菜单显示: 中文释义音频包里有', st);
+            ttsHits = 0;
+            const [dl] = await Promise.all([page.waitForEvent('download'), page.click('[data-axmode="listen"]')]);
+            const pr = probe((await readDownload(dl)).buf);
+            const n  = book.length;
+            const exp = n * (0.9 * 2 + 0.6 + 0.5 + 0.6 + 1.3) + 1.3;
+            ok(ttsHits === 0, '不走网络');
+            ok(pr.errors === '' && Math.abs(pr.dur - exp) < exp * 0.05, '英 英 中 都在, 时长对得上', pr.dur + ' vs ' + exp.toFixed(1));
+            const note = await page.evaluate(() => document.querySelector('.bk-top + .ax-note')?.textContent || '');
+            ok(!/没读出来/.test(note), '没有缺中文的提示', note);
             ok(!errors.length, '无页面错误', errors.join(' | '));
             await ctx.close();
         }
