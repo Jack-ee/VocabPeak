@@ -1,0 +1,278 @@
+// ============================================================
+// audio-export.js — 导出 MP3 (v155)
+// ------------------------------------------------------------
+// 把音频包里已下载的片段拼成一个 MP3 文件, 拷到孩子的手机 / 播放器上离线听。
+//   • AI 短文 / 课文: 整篇按句拼接, 句间短停顿、段间长停顿 (短文用固定朗读者)
+//   • 默写本一页: 每个词读两遍, 后面留出写的时间 (听写用)
+// 为什么不录系统 TTS: 浏览器的 speechSynthesis 不能输出到文件, 只能播。
+// 音频包片段由生成器统一转成 24 kHz 单声道 48 kbps CBR、无 ID3 / Xing 头, 所以
+// 帧可以直接首尾相接; 停顿用同一帧头的「静音帧」(侧信息全 0, 解码为无声) 补齐,
+// 不需要编码器。旧片段带 ID3 / Xing 头的会先剥掉。纯函数部分 (MP3) 供测试直接调用。
+// ============================================================
+window.AudioExport = (function () {
+    'use strict';
+
+    // ─── MP3 帧 ─────────────────────────────────────────────
+    const BR1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    const BR2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    const SR  = { 3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000] };
+
+    /** Parses a Layer III frame header at offset i; null if there is none. */
+    function frameAt(b, i) {
+        if (i + 4 > b.length || b[i] !== 0xFF || (b[i + 1] & 0xE0) !== 0xE0) return null;
+        const ver   = (b[i + 1] >> 3) & 3;
+        const layer = (b[i + 1] >> 1) & 3;
+        const bri   = b[i + 2] >> 4;
+        const sri   = (b[i + 2] >> 2) & 3;
+        if (ver === 1 || layer !== 1 || bri === 0 || bri === 15 || sri === 3) return null;
+        const mpeg1 = ver === 3;
+        const kbps  = (mpeg1 ? BR1 : BR2)[bri];
+        const rate  = SR[ver][sri];
+        const pad   = (b[i + 2] >> 1) & 1;
+        const mono  = (b[i + 3] >> 6) === 3;
+        const size  = Math.floor((mpeg1 ? 144000 : 72000) * kbps / rate) + pad;
+        return {
+            size   : size,
+            rate   : rate,
+            samples: mpeg1 ? 1152 : 576,
+            side   : mpeg1 ? (mono ? 17 : 32) : (mono ? 9 : 17),
+            crc    : (b[i + 1] & 1) === 0,
+        };
+    }
+
+    /** Lists the audio frames of one MP3 clip, skipping ID3v2/ID3v1 tags and Xing/Info/VBRI frames. */
+    function frames(bytes) {
+        const b   = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+        let   i   = 0;
+        let   end = b.length;
+        if (end >= 128 && b[end - 128] === 0x54 && b[end - 127] === 0x41 && b[end - 126] === 0x47) end -= 128;
+        while (i + 10 <= end && b[i] === 0x49 && b[i + 1] === 0x44 && b[i + 2] === 0x33) {
+            const sz = ((b[i + 6] & 0x7F) << 21) | ((b[i + 7] & 0x7F) << 14) | ((b[i + 8] & 0x7F) << 7) | (b[i + 9] & 0x7F);
+            i += 10 + sz + ((b[i + 5] & 0x10) ? 10 : 0);
+        }
+        const out = [];
+        while (i + 4 <= end) {
+            const f = frameAt(b, i);
+            if (!f || i + f.size > end) { i++; continue; }
+            const tag = i + 4 + (f.crc ? 2 : 0) + f.side;
+            const id  = String.fromCharCode(b[tag], b[tag + 1], b[tag + 2], b[tag + 3]);
+            const id2 = String.fromCharCode(b[i + 36], b[i + 37], b[i + 38], b[i + 39]);
+            if (!(out.length === 0 && (id === 'Xing' || id === 'Info' || id2 === 'VBRI'))) {
+                out.push({ at: i, size: f.size, rate: f.rate, samples: f.samples, head: b.subarray(i, i + 4) });
+            }
+            i += f.size;
+        }
+        return out;
+    }
+
+    /** Builds one silent frame from a reference header (no CRC, no padding, zeroed side info). */
+    function silentFrame(head) {
+        const h = new Uint8Array([head[0], head[1] | 1, head[2] & 0xFD, head[3]]);
+        const f = frameAt(h, 0);
+        const s = new Uint8Array(f.size);
+        s.set(h, 0);
+        return { bytes: s, ms: f.samples * 1000 / f.rate };
+    }
+
+    /** Joins MP3 clips and {gap: ms} pauses into one MP3; returns {bytes, seconds, clips}. */
+    function concat(parts) {
+        const items = (parts || []).map(p => (p && p.gap != null) ? p : { fr: frames(p), src: p });
+        const ref   = items.find(x => x.fr && x.fr.length);
+        if (!ref) return { bytes: new Uint8Array(0), seconds: 0, clips: 0 };
+        const sil   = silentFrame(ref.fr[0].head);
+        const chunks = [];
+        let   total  = 0;
+        let   secs   = 0;
+        let   clips  = 0;
+        items.forEach(x => {
+            if (x.gap != null) {
+                const n = Math.round(Math.max(0, Number(x.gap) || 0) / sil.ms);
+                for (let k = 0; k < n; k++) { chunks.push(sil.bytes); total += sil.bytes.length; }
+                secs += n * sil.ms / 1000;
+                return;
+            }
+            if (!x.fr.length) return;
+            const b = x.src instanceof Uint8Array ? x.src : new Uint8Array(x.src);
+            clips++;
+            x.fr.forEach(f => {
+                chunks.push(b.subarray(f.at, f.at + f.size));
+                total += f.size;
+                secs  += f.samples / f.rate;
+            });
+        });
+        const out = new Uint8Array(total);
+        let   o   = 0;
+        chunks.forEach(c => { out.set(c, o); o += c.length; });
+        return { bytes: out, seconds: secs, clips: clips };
+    }
+
+    // ─── 从音频包取片段 ─────────────────────────────────────
+    /** Fetches one clip, trying the given voices first, then the last voice used, then any voice in the pack. */
+    async function clipFor(text, voices, state) {
+        const P = window.TTSPack;
+        if (!P || !P.getClip) return null;
+        const tried = new Set();
+        const order = [].concat(voices || [], state.voice ? [state.voice] : []);
+        for (const v of order) {
+            if (!v || tried.has(v)) continue;
+            tried.add(v);
+            const b = await P.getClip(text, v);
+            if (b) { state.voice = v; return b; }
+        }
+        const any = (await P.getCachedVoices(text)) || [];
+        for (const v of any) {
+            if (tried.has(v)) continue;
+            const b = await P.getClip(text, v);
+            if (b) { state.voice = v; return b; }
+        }
+        return null;
+    }
+    async function blobBytes(b) {
+        if (b.arrayBuffer) return new Uint8Array(await b.arrayBuffer());
+        return new Uint8Array(await new Response(b).arrayBuffer());
+    }
+
+    /** Builds an MP3 from a script of {text, voices, alt} and {gap} items; returns {bytes, seconds, missing}. */
+    async function build(script) {
+        const state   = { voice: '' };
+        const parts   = [];
+        const missing = [];
+        for (const it of script) {
+            if (it.gap != null) { parts.push({ gap: it.gap }); continue; }
+            let blob = await clipFor(it.text, it.voices, state);
+            if (!blob && it.alt && it.alt !== it.text) blob = await clipFor(it.alt, it.voices, state);
+            if (!blob) { missing.push(it.text); parts.push(null); continue; }
+            parts.push(await blobBytes(blob));
+        }
+        // 缺片段的位置连同紧跟的停顿一起去掉, 不留一大段空白
+        const kept = [];
+        parts.forEach((p, i) => {
+            if (p === null) return;
+            if (p.gap != null && i > 0 && parts[i - 1] === null) return;
+            kept.push(p);
+        });
+        const r = concat(kept);
+        return { bytes: r.bytes, seconds: r.seconds, clips: r.clips, missing: missing };
+    }
+
+    // ─── 版式 ───────────────────────────────────────────────
+    const STORY_GAP = { lead: 400, sent: 450, para: 1200, tail: 800 };
+    const PAGE_GAP  = { lead: 600, again: 1200, write: 4500, tail: 800 };
+
+    /** Script for a whole passage: every sentence in order, one narrator for AI passages. */
+    function storyScript(lesson, voices) {
+        const v      = lesson && lesson.narrator ? [lesson.narrator] : (voices || []);
+        const script = [{ gap: STORY_GAP.lead }];
+        (lesson.paras || []).forEach((p, pi) => {
+            if (pi > 0) script.push({ gap: STORY_GAP.para });
+            (p.sentences || []).forEach((s, si) => {
+                if (si > 0) script.push({ gap: STORY_GAP.sent });
+                if (s && s.text) script.push({ text: s.text, voices: v });
+            });
+        });
+        script.push({ gap: STORY_GAP.tail });
+        return script;
+    }
+
+    /** Script for a dictation-book page: each word twice, then time to write it. */
+    function pageScript(rows, voices, headOf) {
+        const script = [{ gap: PAGE_GAP.lead }];
+        rows.forEach(r => {
+            const w   = String(r[1] || '').trim();
+            if (!w) return;
+            const alt = headOf ? headOf(w) : '';
+            script.push({ text: w, alt: alt, voices: voices });
+            script.push({ gap: PAGE_GAP.again });
+            script.push({ text: w, alt: alt, voices: voices });
+            script.push({ gap: PAGE_GAP.write });
+        });
+        script.push({ gap: PAGE_GAP.tail });
+        return script;
+    }
+
+    // ─── 保存 ───────────────────────────────────────────────
+    // 文件名只用 ASCII: 部分浏览器 / 系统对中文的 blob 下载名回退成「download」(没有扩展名)
+    function safeName(s) {
+        return String(s || 'audio').replace(/[^\x20-\x7E]|[\\/:*?"<>|#%]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || 'audio';
+    }
+    /** Hands the MP3 to the browser as a download. */
+    function save(bytes, name) {
+        const blob = new Blob([bytes], { type: 'audio/mpeg' });
+        const url  = URL.createObjectURL(blob);
+        const a    = document.createElement('a');
+        a.href     = url;
+        a.download = safeName(name) + '.mp3';
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => { try { URL.revokeObjectURL(url); a.remove(); } catch (e) {} }, 60000);
+        return a.download;
+    }
+    function mmss(sec) {
+        const s = Math.round(sec);
+        return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    }
+    function toast(msg, ms) { window.App?.showToast?.(msg, ms); }
+
+    // 导出流程: 按钮转「导出中…」, 结束后恢复; 缺片段时说清楚
+    let busy = false;
+    async function run(btn, script, name) {
+        if (busy) return null;
+        if (!window.TTSPack || !(await window.TTSPack.status?.())) {
+            toast('还没下载音频包: 先到 设置 → 语音 点「下载音频包」, 再导出', 4500);
+            return null;
+        }
+        busy = true;
+        const label = btn ? btn.innerHTML : '';
+        if (btn) { btn.disabled = true; btn.textContent = '导出中…'; }
+        try {
+            const r = await build(script);
+            if (!r.clips) {
+                toast('音频包里没有这些内容的录音, 先到 设置 → 语音 更新音频包', 4500);
+                return r;
+            }
+            const file = save(r.bytes, name);
+            const kb   = r.bytes.length / 1024;
+            const size = kb >= 1024 ? (kb / 1024).toFixed(1) + ' MB' : Math.round(kb) + ' KB';
+            toast('已导出 ' + file + ' (' + mmss(r.seconds) + ', ' + size + ')'
+                + (r.missing.length ? '; ' + r.missing.length + ' 处音频包里没有, 已跳过' : ''), 4500);
+            if (r.missing.length) console.log('[AudioExport] 缺片段:', r.missing);
+            r.file = file;
+            return r;
+        } catch (e) {
+            console.error('[AudioExport] 导出失败', e);
+            toast('导出失败: ' + (e && e.message || e));
+            return null;
+        } finally {
+            busy = false;
+            if (btn) { btn.disabled = false; btn.innerHTML = label; }
+        }
+    }
+
+    /** Exports a passage (AI story or textbook lesson) as one MP3. */
+    function exportLesson(lesson, btn) {
+        const voices = window.App?.getPackVoices?.() || [];
+        const name   = (lesson.id ? lesson.id + ' ' : '') + (lesson.title || '');
+        return run(btn, storyScript(lesson, voices), name);
+    }
+
+    /** Exports one dictation-book page as a dictation MP3 (each word twice, then a pause). */
+    function exportPage(pg, rows, btn, headOf) {
+        const voices = window.App?.getPackVoices?.() || [];
+        const n0     = rows.length ? rows[0][0] : 0;
+        const n1     = rows.length ? rows[rows.length - 1][0] : 0;
+        return run(btn, pageScript(rows, voices, headOf), 'Dictation p' + String(pg).padStart(3, '0') + ' (' + n0 + '-' + n1 + ')');
+    }
+
+    return {
+        exportLesson: exportLesson,
+        exportPage  : exportPage,
+        build       : build,
+        storyScript : storyScript,
+        pageScript  : pageScript,
+        frames      : frames,
+        concat      : concat,
+        silentFrame : silentFrame,
+        safeName    : safeName,
+    };
+})();

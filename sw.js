@@ -1,5 +1,14 @@
 // sw.js — VocabPeak Service Worker
 
+// hsv-v58 (?v=155) — 导出音频 + 打印短文:
+//   • 课文 / AI 短文阅读页「🎧 导出音频」: 整篇朗读导出成一个 MP3 (短文用固定朗读者,
+//     句间短停顿、段间长停顿), 拷到孩子的手机 / 播放器上离线听。
+//   • 默写本每页「🎧 导出音频」: 听写 MP3, 每个词读两遍, 后面留 4.5 秒写。
+//   • 音频来自已下载的音频包 (audio-export.js 把片段帧直接拼接, 停顿用静音帧补,
+//     不需要编码器); 系统 TTS 不能录成文件, 音频包里没有的句子 / 词跳过并提示几处。
+//   • 阅读页「🖨 打印」: 干净的全文打印稿, 段落编号、目标词加粗, 译文打开时逐段附
+//     译文, 末尾目标词表。
+//
 // hsv-v57 (?v=154) — 单词卡详细信息一次补齐:
 //   • 3895 个词 (3500 词 + 内置高中词) 的英文释义、2–3 个搭配及中文、例句及翻译、
 //     中文用法提示随软件发布 (enrich-3500.js, 启动后空闲时加载, SW 预缓存可离线)。
@@ -783,7 +792,7 @@
 
 // 缓存名与 EMPro 隔离：Cache Storage 也是按 origin 共享的，两个应用
 // 的 CACHE_NAME 必须不同，否则会互相删除对方的缓存。
-const CACHE_NAME = 'hsv-v57';
+const CACHE_NAME = 'hsv-v58';
 const ASSETS = [
     './',
     './index.html',
@@ -819,6 +828,7 @@ const ASSETS = [
     './sentence-drill.js',
     './sync.js',
     './tts-pack.js',
+    './audio-export.js',
     './course-feed.js',
     './setup-link.js',
     './app.js',

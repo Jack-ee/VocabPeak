@@ -44,6 +44,7 @@
 - 朗读：每篇固定一个朗读者音色，句子用"自然叙述"的要求合成进发音包
 - 发布：源稿在 tools/stories/src/，`python tools/stories/build_stories.py` 校验（目标词数、跨篇不重复、超纲率不超过 4%、每句有译文、超纲词必须有注释）后写入 stories/，提交即被应用增量拉取，同时触发发音包构建
 - 存储：短文是发布物，存本机 IndexedDB hsv_stories，不进 Gist
+- 导出与打印（v155）：阅读页「🎧 导出音频」把整篇朗读存成一个 MP3（句间短停、段间长停），「🖨 打印」出一份干净的全文（段落编号、目标词加粗，译文打开时逐段附译文，第 2 页是目标词表），孩子拿着打印稿边听边看。教材课文同样可用
 
 ### 训练与阅读
 
@@ -77,6 +78,8 @@
 1. 离线发音包：预生成的单词与句子音频（GitHub Release 资产，经 Cloudflare Worker 中转下载），存在独立的 IndexedDB 库里永不淘汰，命中即播、零网络零密钥，单词每次随机换音色
 2. 神经语音：OpenAI gpt-4o-mini-tts，经同一个 Cloudflare Worker 代理（浏览器无法直连 OpenAI），合成结果双层缓存（内存 + IndexedDB），每段文本每设备最多请求一次
 3. 设备自带语音：最终兜底；中文文本始终走设备中文音色
+
+导出音频（v155，audio-export.js）：课文 / AI 短文和默写本每一页都能导出 MP3，拷到手机或 MP3 播放器离线听。默写本导出的是听写版：每个词读两遍，后面留 4.5 秒写字。音频取自已下载的发音包，片段帧直接首尾相接，停顿用同规格的静音帧补，不需要编码器，一篇短文约 1 MB。系统 TTS 不能录成文件，所以发音包里没有的句子或词会跳过，并提示跳过了几处；没装发音包时先提示去 设置 → 语音 下载。
 
 发音包由 GitHub Actions 构建（`tools/generate_audio_pack.py` + `.github/workflows/build-audio-pack.yml`）：在设置里选音色、导出 wordlist.txt、替换 `tools/wordlist.txt` 并提交即触发增量构建；AI 短文不用导出，提交 stories/ 即触发。OpenAI 密钥只存在仓库的 Action Secret 里。
 

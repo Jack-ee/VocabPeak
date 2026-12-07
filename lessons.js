@@ -1129,6 +1129,8 @@ window.Lessons = (function () {
                     ${hasZh ? '<button class="ls-tool-btn" id="ls-read-zh-all" title="\u663E\u793A/\u9690\u85CF\u5168\u90E8\u8BD1\u6587">\u8BD1\u6587</button>' : ''}
                     ${needZhFix ? '<button class="ls-tool-btn ls-zhfix-open" id="ls-zh-fix" title="\u7ED9\u672C\u8BFE\u8865\u5168\u53E5\u7EA7\u4E2D\u6587\u8BD1\u6587">\u{1F310} \u8865\u53E5\u8BD1</button>' : ''}
                     <button class="ls-tool-btn${mode === 'lookup' ? ' on' : ''}" id="ls-tapmode" title="\u5207\u6362: \u70B9\u8BCD\u67E5\u8BCD / \u70B9\u53E5\u542C\u53E5">${mode === 'lookup' ? '\u{1F50D} \u70B9\u8BCD\u67E5\u8BCD' : '\u{1F442} \u70B9\u53E5\u542C\u53E5'}</button>
+                    <button class="ls-tool-btn" id="ls-export-audio" title="把全文朗读导出成一个 MP3 文件, 拷到别的设备离线听">\u{1F3A7}<span class="ls-btn-label"> \u5BFC\u51FA\u97F3\u9891</span></button>
+                    <button class="ls-tool-btn" id="ls-print" title="打印全文 (边听边看); 译文打开时一起打印">\u{1F5A8}<span class="ls-btn-label"> \u6253\u5370</span></button>
                     <span class="ls-read-hint ls-read-hint-bar">${esc(readHint(mode))}</span>
                 </div>
                 <div class="ls-text${mode === 'lookup' ? ' ls-tap-lookup' : ''}">${paras}</div>
@@ -1138,6 +1140,58 @@ window.Lessons = (function () {
             <div class="ls-sheet-overlay" id="ls-sheet-overlay">
                 <div class="ls-sheet" id="ls-sheet"></div>
             </div>`;
+    }
+
+    // ─── 打印 (v155) ───────────────────────────────────────
+    // 打印一份干净的全文, 边听导出的音频边看: 标题、出处、段落编号, 目标词加粗;
+    // 屏幕上译文开着就逐段跟着译文; 末尾附目标词表 (词 · 词性 · 中文)。
+    // 打印用独立的 #ls-print-sheet, @media print 只显示它, 不受页面排版影响。
+    function printHtml(l, withZh) {
+        const sentHtml = (s) => {
+            const hits = (l.words || [])
+                .filter(w => w.sent === s.id)
+                .map(w => ({ w: w, at: findWordStart(s.text, w.surface) }))
+                .filter(x => x.at >= 0)
+                .sort((a, b) => a.at - b.at);
+            let html = '', pos = 0;
+            hits.forEach(x => {
+                if (x.at < pos) return;
+                html += esc(s.text.slice(pos, x.at)) + '<b>' + esc(x.w.surface) + '</b>';
+                pos   = x.at + x.w.surface.length;
+            });
+            return html + esc(s.text.slice(pos));
+        };
+        const paras = (l.paras || []).map((p, i) => {
+            const en = (p.sentences || []).map(sentHtml).join(' ');
+            const zh = withZh && p.zh ? `<div class="pr-zh">${esc(p.zh)}</div>` : '';
+            return `<div class="pr-para"><span class="pr-num">${i + 1}</span><p>${en}</p>${zh}</div>`;
+        }).join('');
+        const sub = [isStory(l) ? l.id : '', genreZh(l.genre), l.titleZh || '']
+            .filter(Boolean).join(' \u00b7 ') + (isStory(l) ? storySpanTxt(l) : '');
+        const words = (l.words || []).map(w =>
+            `<div class="pr-w"><span class="pr-w-en">${esc(w.lemma || w.surface)}</span> <i>${esc(w.pos || '')}</i> ${esc(w.zh || '')}</div>`).join('');
+        const table = words
+            ? `<h2>\u76EE\u6807\u8BCD (${(l.words || []).length})</h2><div class="pr-words">${words}</div>`
+            : '';
+        return `<h1>${esc(l.title || '')}</h1><div class="pr-sub">${esc(sub)}</div>`
+             + `<div class="pr-text">${paras}</div>${table}`
+             + `<div class="pr-foot">VocabPeak \u00b7 ${esc(new Date().toLocaleDateString())}</div>`;
+    }
+    function printLesson(l) {
+        if (!l) return;
+        stopPlay();
+        const zhShown = !!root.querySelector('.ls-para-zh.show');
+        let sheet = document.getElementById('ls-print-sheet');
+        if (!sheet) {
+            sheet    = document.createElement('div');
+            sheet.id = 'ls-print-sheet';
+            document.body.appendChild(sheet);
+        }
+        sheet.innerHTML = printHtml(l, zhShown);
+        document.body.classList.add('ls-printing');
+        const off = () => { document.body.classList.remove('ls-printing'); window.removeEventListener('afterprint', off); };
+        window.addEventListener('afterprint', off);
+        try { window.print(); } catch (e) { off(); }
     }
 
     // 段译显隐: 单段切换 + 全局开关 (按当前是否全显决定方向)。
@@ -2946,6 +3000,9 @@ window.Lessons = (function () {
             }
             return;
         }
+        const expBtn = t.closest('#ls-export-audio');
+        if (expBtn) { stopPlay(); window.AudioExport?.exportLesson?.(curLesson, expBtn); return; }   // v155
+        if (t.closest('#ls-print')) { printLesson(curLesson); return; }                              // v155
         if (t.closest('#ls-sheet-close')) { closeWordSheet(); return; }
         if (t.closest('#ls-lookup-add'))  { addLookupToNotebook(); closeWordSheet(); return; }
         const addBtn = t.closest('[data-addword]');
@@ -3143,6 +3200,7 @@ window.Lessons = (function () {
         stopPlay      : stopPlay,
         speechEntries : speechEntries,
         open          : (id, tab) => openLesson(id, tab || 'read'),   // v152: 默写本里「读这篇短文」
+        printHtml     : printHtml,     // v155: 打印稿, 供测试
         parseImport   : parseImport,   // 纯函数, 供测试/调试
         _sattolo      : sattolo        // 供测试: 错位排列不变量
     };

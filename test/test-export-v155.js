@@ -1,0 +1,274 @@
+// test-export-v155.js — 导出音频 + 打印短文 (v155)
+//   • MP3 拼接 (Node, 用 ffmpeg 生成片段): 剥 ID3 / Xing 头、静音帧停顿、ffmpeg 无错解码、时长对得上
+//   • AI 短文阅读页「🎧 导出音频」: 下载一个 MP3, 句子按朗读者从音频包取, 缺的句子跳过并提示
+//   • 默写本「🎧 导出音频」: 每个词两遍 + 留白, 文件名带页码与序号
+//   • 没装音频包时只提示, 不下载
+//   • 「🖨 打印」: 打印稿含标题、全部段落、目标词加粗、词表; 打印媒体下只显示打印稿;
+//     译文开着时附段译
+// 需要 playwright 与 ffmpeg, 缺任一则跳过。运行: node test/test-export-v155.js
+'use strict';
+const http   = require('http');
+const fs     = require('fs');
+const os     = require('os');
+const path   = require('path');
+const { spawnSync } = require('child_process');
+const H      = require('./_harness');
+
+let chromium;
+try { ({ chromium } = require('playwright')); }
+catch (e) { console.log('跳过: 未安装 playwright'); process.exit(0); }
+if (spawnSync('ffmpeg', ['-version']).status !== 0) { console.log('跳过: 未安装 ffmpeg'); process.exit(0); }
+
+const { ok, sec, done } = H.makeChecker();
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'vp-export-'));
+
+// 与 tools/generate_audio_pack.py 的瘦身参数一致: 24 kHz 单声道 48 kbps, 无 Xing / ID3
+function tone(name, f, sec, tagged) {
+    const out  = path.join(TMP, name);
+    const args = ['-loglevel', 'error', '-y', '-f', 'lavfi', '-i', `sine=f=${f}:d=${sec}`,
+                  '-ac', '1', '-ar', '24000', '-c:a', 'libmp3lame', '-b:a', '48k'];
+    if (!tagged) args.push('-map_metadata', '-1', '-write_xing', '0', '-id3v2_version', '0');
+    spawnSync('ffmpeg', args.concat([out]));
+    return fs.readFileSync(out);
+}
+function probe(buf) {
+    const f = path.join(TMP, 'probe-' + Math.random().toString(36).slice(2) + '.mp3');
+    fs.writeFileSync(f, buf);
+    const d   = spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', f], { encoding: 'utf8' });
+    const dec = spawnSync('ffmpeg', ['-v', 'error', '-i', f, '-f', 'null', '-'], { encoding: 'utf8' });
+    const sil = spawnSync('ffmpeg', ['-i', f, '-af', 'silencedetect=n=-50dB:d=0.3', '-f', 'null', '-'], { encoding: 'utf8' });
+    return {
+        dur   : Number(String(d.stdout).trim()),
+        errors: String(dec.stderr).trim(),
+        gaps  : (String(sil.stderr).match(/silence_duration: [\d.]+/g) || []).map(s => Number(s.split(': ')[1])),
+    };
+}
+
+const CLIP_A = tone('a.mp3', 440, 0.9, false);
+const CLIP_B = tone('b.mp3', 660, 0.6, true);
+
+// ─── MP3 拼接 (Node 沙箱整文件加载) ─────────────────────────
+sec('MP3 拼接');
+{
+    const win = {};
+    new Function('window', fs.readFileSync(path.join(H.DIR, 'audio-export.js'), 'utf8'))(win);
+    const A = win.AudioExport;
+    ok(A && typeof A.concat === 'function', 'audio-export.js 整文件加载');
+    const fa = A.frames(CLIP_A), fb = A.frames(CLIP_B);
+    ok(fa.length > 30 && fa[0].at === 0, '干净片段从第 0 字节就是音频帧', fa.length);
+    ok(CLIP_B.slice(0, 3).toString() === 'ID3' && fb[0].at > 10, '带 ID3 的片段跳过标签', fb[0] && fb[0].at);
+    const x = A.concat([{ gap: 500 }, CLIP_A, { gap: 1000 }, CLIP_B, { gap: 300 }]);
+    const p = probe(x.bytes);
+    ok(x.clips === 2, '拼进 2 个片段');
+    ok(p.errors === '', 'ffmpeg 解码无错', p.errors.slice(0, 200));
+    ok(Math.abs(p.dur - x.seconds) < 0.05, '时长与估算一致', p.dur + ' vs ' + x.seconds);
+    ok(p.gaps.length === 3 && Math.abs(p.gaps[1] - 1.0) < 0.15, '停顿在该在的位置 (中间约 1 秒)', JSON.stringify(p.gaps));
+    const s = A.silentFrame(fa[0].head);
+    ok(s.bytes.length === 144 && Math.abs(s.ms - 24) < 0.01, '静音帧 144 字节 = 24 ms', s.bytes.length + ' / ' + s.ms);
+    ok(A.concat([{ gap: 500 }]).bytes.length === 0, '没有片段时输出为空');
+    ok(A.safeName('S0001 a/b:c?# 中文') === 'S0001 a b c', '文件名去掉非法字符与非 ASCII', A.safeName('S0001 a/b:c?'));
+}
+
+// ─── 真浏览器 ──────────────────────────────────────────────
+const MIME = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css',
+               '.json': 'application/json', '.png': 'image/png' };
+const srv = http.createServer((req, res) => {
+    const rel = decodeURIComponent(req.url.split('?')[0]).replace(/\/$/, '/index.html');
+    const p   = path.join(H.DIR, path.normalize(rel));
+    if (!p.startsWith(H.DIR)) { res.writeHead(403); return res.end(); }
+    fs.readFile(p, (err, buf) => {
+        if (err) { res.writeHead(404); return res.end(); }
+        res.writeHead(200, { 'Content-Type': MIME[path.extname(p)] || 'application/octet-stream' });
+        res.end(buf);
+    });
+});
+
+const S1 = JSON.parse(fs.readFileSync(path.join(H.DIR, 'stories/S0001.json'), 'utf8'));
+const S1_SENTS = [].concat(...S1.paras.map(p => p.sentences.map(s => s.text)));
+
+function seedKid() {
+    localStorage.setItem('hsv_kid_pref_builtin_autoloaded', '1');
+    localStorage.setItem('hsv_kid_pref_display_name', 'T');
+    localStorage.setItem('hsv_kid_pref_plan_mute', '1');
+    localStorage.setItem('hsv_kid_pref_lesson_source', 'ai');
+}
+// 往 hsv-tts-pack 里放片段: [[key, bytes], ...]
+function seedPack(page, entries) {
+    return page.evaluate((list) => new Promise((resolve, reject) => {
+        const rq = indexedDB.open('hsv-tts-pack', 1);
+        rq.onupgradeneeded = () => rq.result.createObjectStore('clips', { keyPath: 'k' });
+        rq.onsuccess = () => {
+            const tx = rq.result.transaction('clips', 'readwrite');
+            const st = tx.objectStore('clips');
+            st.put({ k: '__meta__', generation: 1, voices: ['ash', 'coral'], clipCount: list.length, format: 2 });
+            list.forEach(([k, b]) => st.put({ k: k, blob: new Blob([new Uint8Array(b)], { type: 'audio/mpeg' }) }));
+            tx.oncomplete = () => { rq.result.close(); resolve(); };
+            tx.onerror    = () => reject(tx.error);
+        };
+    }), entries);
+}
+async function fresh(browser, base, pack) {
+    const ctx  = await browser.newContext({ viewport: { width: 1100, height: 1000 }, acceptDownloads: true });
+    const page = await ctx.newPage();
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    page.on('dialog', d => d.accept());
+    await page.route(/^https?:\/\/(?!localhost|127\.0\.0\.1)/, r => r.abort());
+    await page.goto(base + '/__seed__', { waitUntil: 'load' });
+    await page.evaluate(seedKid);
+    await page.goto(base + '/index.html', { waitUntil: 'load' });
+    if (pack) await seedPack(page, pack);
+    await page.waitForTimeout(1500);
+    await page.evaluate(() => window.Stories && Stories.check(true));
+    await page.waitForTimeout(800);
+    return { ctx, page, errors };
+}
+async function readDownload(dl) {
+    const p = await dl.path();
+    return { name: dl.suggestedFilename(), buf: fs.readFileSync(p) };
+}
+const norm = (t) => String(t).trim().toLowerCase().replace(/\s+/g, ' ');
+
+srv.listen(0, async () => {
+    const base    = 'http://localhost:' + srv.address().port;
+    const browser = await chromium.launch();
+    try {
+        sec('AI 短文导出音频');
+        {
+            // 朗读者 coral 的句子都在, 只缺最后一句; 另放一个别的音色的第一句, 不该被用上
+            const a = Array.from(CLIP_A), b = Array.from(CLIP_B);
+            const pack = S1_SENTS.slice(0, -1).map(t => [S1.narrator + '|' + norm(t), a]);
+            pack.push(['ash|' + norm(S1_SENTS[0]), b]);
+            const { ctx, page, errors } = await fresh(browser, base, pack);
+            await page.click('.nav-tab[data-nav="lessons"]');
+            await page.evaluate(() => Lessons.open('S0001', 'read'));
+            await page.waitForSelector('#ls-export-audio');
+            ok(await page.isVisible('#ls-print'), '阅读页有「打印」按钮');
+            const [dl] = await Promise.all([page.waitForEvent('download'), page.click('#ls-export-audio')]);
+            const f  = await readDownload(dl);
+            const pr = probe(f.buf);
+            ok(f.name === 'S0001 A Term Abroad.mp3', '文件名 = 编号 + 标题', f.name);
+            ok(pr.errors === '', '导出的 MP3 解码无错', pr.errors.slice(0, 200));
+            const n   = S1_SENTS.length - 1;
+            const min = n * 0.85;
+            ok(pr.dur > min && pr.dur < n * 0.9 + n * 1.3 + 2, '时长 ≈ 句数 × 片段 + 停顿', pr.dur + ' s / ' + n + ' 句');
+            ok(f.buf.length < 200 * 1024, '体积小 (48 kbps)', f.buf.length);
+            await page.waitForTimeout(200);
+            const t = await page.evaluate(() => [...document.querySelectorAll('#toast-container .toast')].map(e => e.textContent).join(' | '));
+            ok(/1 处/.test(t || ''), '提示缺 1 句已跳过', t);
+            ok(await page.isEnabled('#ls-export-audio') && await page.locator('#ls-export-audio .ls-btn-label').count() === 1,
+               '按钮恢复');
+            ok(!errors.length, '无页面错误', errors.join(' | '));
+            await ctx.close();
+        }
+
+        sec('没装音频包');
+        {
+            const { ctx, page } = await fresh(browser, base, null);
+            await page.click('.nav-tab[data-nav="lessons"]');
+            await page.evaluate(() => Lessons.open('S0001', 'read'));
+            await page.waitForSelector('#ls-export-audio');
+            let got = false;
+            page.on('download', () => { got = true; });
+            await page.click('#ls-export-audio');
+            await page.waitForTimeout(600);
+            const t = await page.evaluate(() => [...document.querySelectorAll('#toast-container .toast')].map(e => e.textContent).join(' | '));
+            ok(!got, '不下载');
+            ok(/下载音频包/.test(t || ''), '提示先下载音频包', t);
+            await ctx.close();
+        }
+
+        sec('默写本一页导出');
+        {
+            const book = await (async () => {
+                const ctx0 = await browser.newContext();
+                const p0   = await ctx0.newPage();
+                await p0.goto(base + '/__seed__');
+                await p0.addScriptTag({ path: path.join(H.DIR, 'book-3500.js') });
+                const rows = await p0.evaluate(() => { const B = window.HSV_BOOK; return B.rows.filter(r => r[0] >= B.pages[1] && r[0] < B.pages[2]); });
+                await ctx0.close();
+                return rows;
+            })();
+            const a    = Array.from(CLIP_A);
+            const pack = book.slice(1).map(r => ['ash|' + norm(r[1]), a]);   // 缺第一个词
+            const { ctx, page, errors } = await fresh(browser, base, pack);
+            await page.evaluate(() => DB.setPref('book_page', '2'));
+            await page.click('.nav-tab[data-nav="book"]');
+            await page.waitForSelector('#bk-audio');
+            const [dl] = await Promise.all([page.waitForEvent('download'), page.click('#bk-audio')]);
+            const f  = await readDownload(dl);
+            const pr = probe(f.buf);
+            const n  = book.length - 1;
+            ok(f.name === 'Dictation p002 (' + book[0][0] + '-' + book[book.length - 1][0] + ').mp3', '文件名带页码与序号', f.name);
+            ok(pr.errors === '', '解码无错', pr.errors.slice(0, 200));
+            const expect = n * (0.9 * 2 + 1.2 + 4.5) + 0.6 + 0.8;
+            ok(Math.abs(pr.dur - expect) < expect * 0.03, '每词两遍 + 留白, 时长对得上', pr.dur + ' vs ' + expect.toFixed(1));
+            ok(pr.gaps.filter(g => g > 4).length >= n - 1, '每个词后都有 4 秒以上的写字时间', pr.gaps.filter(g => g > 4).length + '/' + n);
+            ok(!errors.length, '无页面错误', errors.join(' | '));
+            await ctx.close();
+        }
+
+        sec('打印');
+        {
+            const { ctx, page, errors } = await fresh(browser, base, null);
+            await page.evaluate(() => { window.__printed = 0; window.print = () => { window.__printed++; }; });
+            await page.click('.nav-tab[data-nav="lessons"]');
+            await page.evaluate(() => Lessons.open('S0001', 'read'));
+            await page.waitForSelector('#ls-print');
+            await page.click('#ls-print');
+            ok(await page.evaluate(() => window.__printed) === 1, '调用了 window.print');
+            const info = await page.evaluate(() => {
+                const s = document.getElementById('ls-print-sheet');
+                return { h1: s.querySelector('h1').textContent, paras: s.querySelectorAll('.pr-para').length,
+                         bold: s.querySelectorAll('.pr-text b').length, rows: s.querySelectorAll('.pr-words .pr-w').length,
+                         zh: s.querySelectorAll('.pr-zh').length, text: s.textContent };
+            });
+            ok(info.h1 === S1.title, '标题', info.h1);
+            ok(info.paras === S1.paras.length, '全部段落', info.paras + '/' + S1.paras.length);
+            ok(S1_SENTS.every(t => info.text.replace(/\s+/g, ' ').includes(t)), '每一句都在打印稿里');
+            ok(info.bold >= S1.words.length - 2, '目标词加粗', info.bold + '/' + S1.words.length);
+            ok(info.rows === S1.words.length, '末尾目标词表', info.rows);
+            ok(info.zh === 0, '译文没开时不印译文');
+            await page.emulateMedia({ media: 'print' });
+            ok(await page.isVisible('#ls-print-sheet') && !(await page.isVisible('#ls-export-audio')),
+               '打印媒体下只显示打印稿');
+            await page.emulateMedia({ media: 'screen' });
+            ok(!(await page.isVisible('#ls-print-sheet')), '屏幕上看不到打印稿');
+            await page.click('#ls-read-zh-all');
+            await page.click('#ls-print');
+            const zh = await page.evaluate(() => document.querySelectorAll('#ls-print-sheet .pr-zh').length);
+            ok(zh === S1.paras.length, '译文开着时逐段附译文', zh);
+            ok(!errors.length, '无页面错误', errors.join(' | '));
+            await ctx.close();
+        }
+
+        sec('窄屏不溢出');
+        {
+            const ctx  = await browser.newContext({ viewport: { width: 390, height: 800 } });
+            const page = await ctx.newPage();
+            await page.route(/^https?:\/\/(?!localhost|127\.0\.0\.1)/, r => r.abort());
+            await page.goto(base + '/__seed__');
+            await page.evaluate(seedKid);
+            await page.goto(base + '/index.html', { waitUntil: 'load' });
+            await page.waitForTimeout(1500);
+            await page.evaluate(() => Stories.check(true));
+            await page.waitForTimeout(800);
+            await page.click('.nav-tab[data-nav="lessons"]');
+            await page.evaluate(() => Lessons.open('S0001', 'read'));
+            await page.waitForSelector('#ls-print');
+            const w1 = await page.evaluate(() => document.documentElement.scrollWidth);
+            await page.click('.nav-tab[data-nav="book"]');
+            await page.waitForSelector('#bk-audio');
+            const w2 = await page.evaluate(() => document.documentElement.scrollWidth);
+            ok(w1 <= 390 && w2 <= 390, '阅读页与默写本 390px 不横向溢出', w1 + ' / ' + w2);
+            await ctx.close();
+        }
+    } catch (e) {
+        ok(false, '异常', e && e.stack);
+    } finally {
+        await browser.close();
+        srv.close();
+        fs.rmSync(TMP, { recursive: true, force: true });
+        done('导出音频与打印');
+    }
+});

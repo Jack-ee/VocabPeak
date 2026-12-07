@@ -9,6 +9,7 @@
 //   • 点一行: 词卡 —— 发音、音标、中文、搭配、AI 短文里的原句 (可直接
 //     去读那篇)、在单词本里的状态 (斩 / 取消斩 / 加入单词本); 卡片里也能
 //     上一个 / 下一个
+//   • 🎧 导出音频 (v155): 这一页做成听写 MP3 (每词两遍 + 留白), 拷到别的设备听
 // 页码按 PDF 分页: 封面之后第 1 页 = #1–#32, 共 120 页。
 // ============================================================
 window.Book = (function () {
@@ -144,6 +145,7 @@ window.Book = (function () {
                     <div class="bk-tools">
                         <input id="bk-find" type="text" placeholder="找序号或单词" autocomplete="off" autocapitalize="off" spellcheck="false">
                         <button class="bk-btn${hide ? ' on' : ''}" id="bk-hide" title="遮住英文, 对着中文自己默; 点一下看答案">${hide ? '显示英文' : '遮住英文'}</button>
+                        <button class="bk-btn" id="bk-audio" title="把这一页导出成 MP3 听写音频: 每个词读两遍, 留出写的时间">\u{1F3A7} 导出音频</button>
                         <button class="bk-btn bk-main" id="bk-dic" title="听发音写英文, 整页">\u{1F4DD} 默写这一页</button>
                     </div>
                 </div>
@@ -292,6 +294,8 @@ window.Book = (function () {
         if (t.closest('#bk-next') || t.closest('#bk-next2')) { setPage(page + 1); return; }
         if (t.closest('#bk-hide')) { hide = !hide; shown = new Set(); render(); return; }
         if (t.closest('#bk-dic'))  { window.Daily?.start?.({ page: page }); return; }
+        const ab = t.closest('#bk-audio');                     // v155: 导出这一页的听写 MP3
+        if (ab) { window.AudioExport?.exportPage?.(page, rowsOf(page), ab, headOf); return; }
         if (t.closest('#bk-sh-x') || t === root.querySelector('#bk-sheet-ov')) { closeSheet(); return; }
         if (t.closest('#bk-sh-prev')) { stepSheet(-1); return; }
         if (t.closest('#bk-sh-next')) { stepSheet(1); return; }

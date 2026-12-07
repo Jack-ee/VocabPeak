@@ -1287,3 +1287,34 @@
 #ls-list-lesson { flex: 0 0 auto; }
 .ls-read-navb:disabled { opacity: 0.4; cursor: default; }
 .ls-read-navt { color: var(--text-tertiary); font-size: 12px; }
+
+/* v155: 窄屏工具条放不下, 导出音频 / 打印只留图标 */
+@media (max-width: 600px) { .ls-read-bar .ls-btn-label { display: none; } }
+
+/* ─── v155 打印全文 (#ls-print-sheet 只在打印时出现) ─────────── */
+#ls-print-sheet { display: none; }
+@media print {
+    @page { size: A4; margin: 16mm 16mm 18mm; }
+    body.ls-printing > *:not(#ls-print-sheet) { display: none !important; }
+    body.ls-printing { background: #fff !important; }
+    body.ls-printing #ls-print-sheet {
+        display     : block;
+        color       : #000;
+        font-family : Georgia, "Times New Roman", "Songti SC", "SimSun", serif;
+        font-size   : 13.5pt;
+        line-height : 1.75;
+    }
+    #ls-print-sheet h1        { font-size: 20pt; margin: 0 0 2pt; line-height: 1.25; }
+    #ls-print-sheet h2        { font-size: 12pt; margin: 0 0 6pt; break-before: page; break-after: avoid; }
+    #ls-print-sheet .pr-sub   { font-size: 10pt; color: #444; margin-bottom: 12pt; }
+    #ls-print-sheet .pr-para  { position: relative; padding-left: 22pt; margin-bottom: 9pt; break-inside: avoid; }
+    #ls-print-sheet .pr-num   { position: absolute; left: 0; top: 2pt; font-size: 9pt; color: #666; }
+    #ls-print-sheet .pr-para p { margin: 0; text-align: justify; }
+    #ls-print-sheet .pr-text b { font-weight: 700; text-decoration: underline; text-underline-offset: 2pt; }
+    #ls-print-sheet .pr-zh    { font-size: 10.5pt; color: #333; margin-top: 3pt; line-height: 1.6; }
+    #ls-print-sheet .pr-words { columns: 2; column-gap: 18pt; font-size: 10pt; line-height: 1.45; }
+    #ls-print-sheet .pr-w     { break-inside: avoid; border-bottom: 0.5pt solid #ddd; padding: 1.5pt 0; }
+    #ls-print-sheet .pr-w-en  { font-weight: 700; }
+    #ls-print-sheet .pr-w i   { color: #555; font-style: normal; font-size: 9pt; margin: 0 3pt; }
+    #ls-print-sheet .pr-foot  { margin-top: 14pt; font-size: 8.5pt; color: #888; text-align: right; }
+}
