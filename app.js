@@ -354,14 +354,16 @@
     // Fetch one clip from OpenAI, retrying transient failures (429 rate
     // limit, 5xx) with backoff. Throws only after retries are exhausted
     // or on a non-retryable error (bad key / bad request).
-    async function ttsFetch(text, voice, rate, key, signal) {
-        const body = JSON.stringify({
+    async function ttsFetch(text, voice, rate, key, signal, instructions) {
+        const req  = {
             model           : 'gpt-4o-mini-tts',
             voice           : voice,
             input           : String(text),
             response_format : 'mp3',
             speed           : Math.max(0.5, Math.min(1.5, Number(rate) || 1))
-        });
+        };
+        if (instructions) req.instructions = String(instructions);   // v156: 导出用
+        const body = JSON.stringify(req);
         const endpoint = ttsEndpoint();
         const viaProxy = endpoint !== OPENAI_TTS_URL;
         console.log('[tts] fetch \u2192 voice="' + voice + '" chars=' + String(text).length +
@@ -469,13 +471,16 @@
         const proxy = (window.DB?.getPref?.('tts_proxy_url', '') || '').trim();
         return !!proxy && navigator.onLine !== false;
     }
-    async function exportClip(text, voice) {
+    // opts.instructions: 朗读要求 (gpt-4o-mini-tts 不理 speed, 慢速 / 中文靠这个);
+    // opts.tag 进缓存键, 同一文本的慢速版、中文版与普通版分开缓存。
+    async function exportClip(text, voice, opts) {
+        const o    = opts || {};
         const v    = NEURAL_VOICES.includes(voice) ? voice : neuralVoice();
-        const k    = `${v}|${text}`;
+        const k    = o.tag ? `${v}|${o.tag}|${text}` : `${v}|${text}`;
         let   blob = await ttsCacheGet(k);
         if (blob) return blob;
         if (!exportTtsReady()) return null;
-        blob = await ttsFetch(text, v, 1, neuralKey());
+        blob = await ttsFetch(text, v, 1, neuralKey(), undefined, o.instructions);
         ttsCachePut(k, blob);
         return blob;
     }

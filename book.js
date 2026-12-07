@@ -9,7 +9,8 @@
 //   • 点一行: 词卡 —— 发音、音标、中文、搭配、AI 短文里的原句 (可直接
 //     去读那篇)、在单词本里的状态 (斩 / 取消斩 / 加入单词本); 卡片里也能
 //     上一个 / 下一个
-//   • 🎧 导出音频 (v155): 这一页做成听写 MP3 (每词两遍 + 留白), 拷到别的设备听
+//   • 🎧 导出音频 (v155/v156): 这一页做成 MP3 拷到别的设备听 —— 听记版 (英 英 中) 或
+//     默写版 (慢速两遍 + 留白), 也可两个都导
 // 页码按 PDF 分页: 封面之后第 1 页 = #1–#32, 共 120 页。
 // ============================================================
 window.Book = (function () {
@@ -145,7 +146,14 @@ window.Book = (function () {
                     <div class="bk-tools">
                         <input id="bk-find" type="text" placeholder="找序号或单词" autocomplete="off" autocapitalize="off" spellcheck="false">
                         <button class="bk-btn${hide ? ' on' : ''}" id="bk-hide" title="遮住英文, 对着中文自己默; 点一下看答案">${hide ? '显示英文' : '遮住英文'}</button>
-                        <button class="bk-btn" id="bk-audio" title="把这一页导出成 MP3 听写音频: 每个词读两遍, 留出写的时间">\u{1F3A7} 导出音频</button>
+                        <span class="bk-audio-wrap">
+                            <button class="bk-btn" id="bk-audio" title="把这一页导出成 MP3, 拷到别的设备听">\u{1F3A7} 导出音频</button>
+                            <span class="bk-audio-menu" id="bk-audio-menu" hidden>
+                                <button data-axmode="listen"><b>\u{1F442} 听记版</b><small>英文读两遍 + 中文释义, 节奏快, 平时听</small></button>
+                                <button data-axmode="write"><b>\u270D\uFE0F 默写版</b><small>慢速读两遍, 留 5 秒写, 听写用</small></button>
+                                <button data-axmode="both"><b>两个都导出</b><small>下载两个 MP3</small></button>
+                            </span>
+                        </span>
                         <button class="bk-btn bk-main" id="bk-dic" title="听发音写英文, 整页">\u{1F4DD} 默写这一页</button>
                     </div>
                 </div>
@@ -294,12 +302,21 @@ window.Book = (function () {
         if (t.closest('#bk-next') || t.closest('#bk-next2')) { setPage(page + 1); return; }
         if (t.closest('#bk-hide')) { hide = !hide; shown = new Set(); render(); return; }
         if (t.closest('#bk-dic'))  { window.Daily?.start?.({ page: page }); return; }
-        const ab = t.closest('#bk-audio');                     // v155: 导出这一页的听写 MP3
-        if (ab) {
-            if (window.AudioExport) window.AudioExport.exportPage(page, rowsOf(page), ab, headOf);
-            else window.App?.showToast?.('导出模块没加载 (audio-export.js): 确认已上传到网站, 再刷新页面', 5000);
+        // v155/v156: 导出这一页的 MP3 —— 先选版式 (听记版 / 默写版 / 两个都要)
+        const menu = root.querySelector('#bk-audio-menu');
+        const ab   = t.closest('#bk-audio');
+        if (ab) { if (menu) menu.hidden = !menu.hidden; return; }
+        const pick = t.closest('[data-axmode]');
+        if (pick) {
+            if (menu) menu.hidden = true;
+            const btn = root.querySelector('#bk-audio');
+            if (!window.AudioExport) { window.App?.showToast?.('导出模块没加载 (audio-export.js): 确认已上传到网站, 再刷新页面', 5000); return; }
+            const rows  = rowsOf(page);
+            const modes = pick.dataset.axmode === 'both' ? ['listen', 'write'] : [pick.dataset.axmode];
+            (async () => { for (const m of modes) await window.AudioExport.exportPage(page, rows, btn, headOf, m); })();
             return;
         }
+        if (menu && !menu.hidden) menu.hidden = true;
         if (t.closest('#bk-sh-x') || t === root.querySelector('#bk-sheet-ov')) { closeSheet(); return; }
         if (t.closest('#bk-sh-prev')) { stepSheet(-1); return; }
         if (t.closest('#bk-sh-next')) { stepSheet(1); return; }

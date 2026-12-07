@@ -1,7 +1,7 @@
 // test-export-v155.js — 导出音频 + 打印短文 (v155)
 //   • MP3 拼接 (Node, 用 ffmpeg 生成片段): 剥 ID3 / Xing 头、静音帧停顿、ffmpeg 无错解码、时长对得上
 //   • AI 短文阅读页「🎧 导出音频」: 下载一个 MP3, 句子按朗读者从音频包取, 缺的句子跳过并提示
-//   • 默写本「🎧 导出音频」: 每个词两遍 + 留白, 文件名带页码与序号
+//   • 默写本「🎧 导出音频」: 选版式 —— 默写版 (慢速两遍 + 留白) / 听记版 (英 英 中) / 两个都导
 //   • 没装音频包时只提示 (留在工具条下方), 不下载; 配了 TTS 代理则在线合成兜底, 第二次用缓存
 //   • audio-export.js 没部署时按钮给出提示, 不是没反应
 //   • 「🖨 打印」: 打印稿含标题、全部段落、目标词加粗、词表; 打印媒体下只显示打印稿;
@@ -79,12 +79,18 @@ sec('MP3 拼接');
 const MIME = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css',
                '.json': 'application/json', '.png': 'image/png' };
 let ttsHits = 0;
+const ttsBodies = [];
 const srv = http.createServer((req, res) => {
     if (req.url.split('?')[0] === '/tts') {             // 假 TTS 代理: 返回一个 24 kHz 片段
         ttsHits++;
-        req.resume();
-        res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Access-Control-Allow-Origin': '*' });
-        return res.end(CLIP_A);
+        let body = '';
+        req.on('data', c => { body += c; });
+        req.on('end', () => {
+            try { ttsBodies.push(JSON.parse(body)); } catch (e) { ttsBodies.push({}); }
+            res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Access-Control-Allow-Origin': '*' });
+            res.end(CLIP_A);
+        });
+        return;
     }
     const rel = decodeURIComponent(req.url.split('?')[0]).replace(/\/$/, '/index.html');
     const p   = path.join(H.DIR, path.normalize(rel));
@@ -248,15 +254,55 @@ srv.listen(0, async () => {
             await page.evaluate(() => DB.setPref('book_page', '2'));
             await page.click('.nav-tab[data-nav="book"]');
             await page.waitForSelector('#bk-audio');
-            const [dl] = await Promise.all([page.waitForEvent('download'), page.click('#bk-audio')]);
+            await page.click('#bk-audio');
+            ok(await page.isVisible('[data-axmode="listen"]') && await page.isVisible('[data-axmode="write"]'),
+               '点「导出音频」先选版式: 听记版 / 默写版');
+            const [dl] = await Promise.all([page.waitForEvent('download'), page.click('[data-axmode="write"]')]);
+            ok(!(await page.isVisible('#bk-audio-menu')), '选完菜单收起');
             const f  = await readDownload(dl);
             const pr = probe(f.buf);
             const n  = book.length - 1;
-            ok(f.name === 'Dictation p002 (' + book[0][0] + '-' + book[book.length - 1][0] + ').mp3', '文件名带页码与序号', f.name);
+            ok(f.name === 'Dictation p002 (' + book[0][0] + '-' + book[book.length - 1][0] + ') write.mp3', '文件名带页码、序号与版式', f.name);
             ok(pr.errors === '', '解码无错', pr.errors.slice(0, 200));
-            const expect = n * (0.9 * 2 + 1.2 + 4.5) + 0.6 + 0.8;
+            const expect = n * (0.9 * 2 + 1.5 + 5) + 0.6 + 0.8;
             ok(Math.abs(pr.dur - expect) < expect * 0.03, '每词两遍 + 留白, 时长对得上', pr.dur + ' vs ' + expect.toFixed(1));
-            ok(pr.gaps.filter(g => g > 4).length >= n - 1, '每个词后都有 4 秒以上的写字时间', pr.gaps.filter(g => g > 4).length + '/' + n);
+            ok(pr.gaps.filter(g => g > 4).length >= n - 1, '默写版: 每个词后都有 4 秒以上的写字时间', pr.gaps.filter(g => g > 4).length + '/' + n);
+            await page.waitForTimeout(300);
+
+            // 听记版: 没配代理 → 中文读不出, 提示去配代理, 英文照导
+            await page.click('#bk-audio');
+            const [dl2] = await Promise.all([page.waitForEvent('download'), page.click('[data-axmode="listen"]')]);
+            const f2 = await readDownload(dl2);
+            ok(/ listen\.mp3$/.test(f2.name), '听记版文件名', f2.name);
+            const note = await page.evaluate(() => document.querySelector('.bk-top + .ax-note')?.textContent || '');
+            ok(/中文释义没读出来/.test(note) && /代理/.test(note), '没配代理: 说明中文要配 TTS 代理', note);
+
+            // 配了代理: 中文在线合成; 默写版慢速词也在线合成 (带 instructions)
+            await page.evaluate((u) => DB.setPref('tts_proxy_url', u), base + '/tts');
+            ttsHits = 0; ttsBodies.length = 0;
+            await page.click('#bk-audio');
+            const [dl3] = await Promise.all([page.waitForEvent('download', { timeout: 60000 }), page.click('[data-axmode="listen"]')]);
+            const p3 = probe((await readDownload(dl3)).buf);
+            const zhN = ttsBodies.filter(b => /[\u4e00-\u9fff]/.test(b.input || '')).length;
+            const zhU = await page.evaluate((rows) => new Set(rows.map(r => AudioExport.zhSpeech(r[3])).filter(Boolean)).size, book);
+            ok(zhN === zhU, '每个不同的中文释义合成一次 (相同释义走缓存)', zhN + '/' + zhU);
+            ok(ttsBodies.some(b => /普通话/.test(b.instructions || '')), '中文带普通话朗读要求');
+            ok(ttsBodies.every(b => !/[a-z]\./i.test(b.input || '')), '读的中文去掉了词性标记', JSON.stringify(ttsBodies.slice(0, 3).map(b => b.input)));
+            const expL = book.length * (0.9 * 3 + 0.5 + 0.6 + 1.3) + 1.3;
+            ok(p3.errors === '' && Math.abs(p3.dur - expL) < expL * 0.05, '听记版: 英 英 中, 时长对得上', p3.dur + ' vs ' + expL.toFixed(1));
+            ttsBodies.length = 0;
+            await page.click('#bk-audio');
+            const [dl4] = await Promise.all([page.waitForEvent('download', { timeout: 60000 }), page.click('[data-axmode="write"]')]);
+            await readDownload(dl4);
+            ok(ttsBodies.length >= book.length && ttsBodies.every(b => /slowly/.test(b.instructions || '')),
+               '默写版: 单词按慢速要求在线合成', ttsBodies.length);
+            // 两个都导出
+            const got = [];
+            page.on('download', d => got.push(d.suggestedFilename()));
+            await page.click('#bk-audio');
+            await page.click('[data-axmode="both"]');
+            for (let i = 0; i < 100 && got.length < 2; i++) await page.waitForTimeout(200);
+            ok(got.length === 2 && /listen/.test(got[0]) && /write/.test(got[1]), '两个都导出: 先听记版再默写版', JSON.stringify(got));
             ok(!errors.length, '无页面错误', errors.join(' | '));
             await ctx.close();
         }

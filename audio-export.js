@@ -3,7 +3,9 @@
 // ------------------------------------------------------------
 // 把音频包里已下载的片段拼成一个 MP3 文件, 拷到孩子的手机 / 播放器上离线听。
 //   • AI 短文 / 课文: 整篇按句拼接, 句间短停顿、段间长停顿 (短文用固定朗读者)
-//   • 默写本一页: 每个词读两遍, 后面留出写的时间 (听写用)
+//   • 默写本一页两种版式 (v156): 听记版 = 英 · 英 · 中文释义, 节奏紧凑, 平时听;
+//     默写版 = 慢速读两遍, 后面留 5 秒写。中文和慢速发音音频包里没有, 经 TTS
+//     代理在线合成 (gpt-4o-mini-tts 不理 speed 参数, 慢速靠 instructions), 合成过的缓存在本机
 //   • 音频包里没有的 (没下载 / 不是最新), 用神经语音缓存或经 TTS 代理现合成兜底;
 //     结果写在工具条下方一行, 不只是一闪而过的 toast
 // 为什么不录系统 TTS: 浏览器的 speechSynthesis 不能输出到文件, 只能播。
@@ -139,28 +141,43 @@ window.AudioExport = (function () {
     async function build(script, onProgress) {
         const state   = { voice: '' };
         const parts   = [];
-        const missing = [];
-        const total   = script.filter(it => it.text).length;
+        const missing   = [];
+        let   missingZh = 0;
+        const total     = script.filter(it => it.text).length;
         const fb      = { ok: !!(window.App && window.App.exportClip), dead: false, n: 0, err: '' };
         let   done    = 0;
         for (const it of script) {
             if (it.gap != null) { parts.push({ gap: it.gap }); continue; }
-            let blob = await clipFor(it.text, it.voices, state);
-            if (!blob && it.alt && it.alt !== it.text) blob = await clipFor(it.alt, it.voices, state);
-            // 音频包里没有: 神经语音缓存 / 经 TTS 代理现合成 (同一朗读者); 一次合成失败就不再试
-            if (!blob && fb.ok && !fb.dead) {
+            // 神经语音缓存 / 经 TTS 代理现合成 (同一朗读者); 一次合成失败就不再试
+            const online = async () => {
+                if (!fb.ok || fb.dead) return null;
                 try {
-                    blob = await window.App.exportClip(it.text, (it.voices || [])[0] || state.voice);
-                    if (blob) fb.n++;
+                    const b = await window.App.exportClip(it.text, (it.voices || [])[0] || state.voice, it.tts);
+                    if (b) fb.n++;
+                    return b;
                 } catch (e) {
                     fb.dead = true;
                     fb.err  = (e && e.message) || String(e);
-                    console.warn('[AudioExport] 合成兜底失败, 不再尝试:', fb.err);
+                    console.warn('[AudioExport] 在线合成失败, 不再尝试:', fb.err);
+                    return null;
                 }
+            };
+            let blob = null;
+            // online: 'only' = 只能在线 (中文释义); 'first' = 优先在线 (慢速版), 不行再用音频包
+            if (it.online) blob = await online();
+            if (!blob && it.online !== 'only') {
+                blob = await clipFor(it.text, it.voices, state);
+                if (!blob && it.alt && it.alt !== it.text) blob = await clipFor(it.alt, it.voices, state);
+                if (!blob && !it.online) blob = await online();
             }
             done++;
             if (typeof onProgress === 'function') onProgress(done, total);
-            if (!blob) { missing.push(it.text); parts.push(null); continue; }
+            if (!blob) {
+                missing.push(it.zh ? '(中文) ' + it.text : it.text);
+                if (it.zh) missingZh++;
+                parts.push(null);
+                continue;
+            }
             parts.push(await blobBytes(blob));
         }
         // 缺片段的位置连同紧跟的停顿一起去掉, 不留一大段空白
@@ -171,12 +188,18 @@ window.AudioExport = (function () {
             kept.push(p);
         });
         const r = concat(kept);
-        return { bytes: r.bytes, seconds: r.seconds, clips: r.clips, missing: missing, synth: fb.n, synthErr: fb.err };
+        return { bytes: r.bytes, seconds: r.seconds, clips: r.clips, missing: missing, missingZh: missingZh, synth: fb.n, synthErr: fb.err };
     }
 
     // ─── 版式 ───────────────────────────────────────────────
     const STORY_GAP = { lead: 400, sent: 450, para: 1200, tail: 800 };
-    const PAGE_GAP  = { lead: 600, again: 1200, write: 4500, tail: 800 };
+    // 默写本两种版式: listen = 听记版 (英 · 英 · 中文, 紧凑); write = 默写版 (慢速读两遍, 留写字时间)
+    const PAGE_GAP = {
+        listen: { lead: 500, again: 500, zh: 600, next: 1300, tail: 800 },
+        write : { lead: 600, again: 1500, write: 5000, tail: 800 },
+    };
+    const TTS_SLOW = { tag: 'slow', instructions: 'You are an English teacher giving a spelling dictation. Say the word or phrase slowly and very clearly, once. Say nothing else.' };
+    const TTS_ZH   = { tag: 'zh', instructions: '用标准普通话清晰自然地朗读这段中文词义, 语速适中, 不要读出别的内容。' };
 
     /** Script for a whole passage: every sentence in order, one narrator for AI passages. */
     function storyScript(lesson, voices) {
@@ -193,19 +216,47 @@ window.AudioExport = (function () {
         return script;
     }
 
-    /** Script for a dictation-book page: each word twice, then time to write it. */
-    function pageScript(rows, voices, headOf) {
-        const script = [{ gap: PAGE_GAP.lead }];
+    /** Cleans a book meaning for speech: drops part-of-speech tags and brackets, keeps the first three senses. */
+    function zhSpeech(zh) {
+        const t = String(zh || '')
+            .replace(/[（(][^）)]*[）)]/g, '')
+            .replace(/(?:[a-z]+\.\s*)+/gi, ' ')
+            .replace(/[&＆]/g, '；');
+        const seen = [];
+        t.split(/[；;，,、\s]+/).forEach(x => {
+            x = x.replace(/[…\.。]+$/g, '').trim();
+            if (x && /[\u4e00-\u9fff]/.test(x) && seen.indexOf(x) < 0) seen.push(x);
+        });
+        return seen.slice(0, 3).join('，');
+    }
+
+    /** Script for a dictation-book page: 'listen' = word, word, Chinese; 'write' = slow word twice, then time to write. */
+    function pageScript(rows, voices, headOf, mode) {
+        const m      = mode === 'listen' ? 'listen' : 'write';
+        const g      = PAGE_GAP[m];
+        const script = [{ gap: g.lead }];
         rows.forEach(r => {
             const w   = String(r[1] || '').trim();
             if (!w) return;
             const alt = headOf ? headOf(w) : '';
-            script.push({ text: w, alt: alt, voices: voices });
-            script.push({ gap: PAGE_GAP.again });
-            script.push({ text: w, alt: alt, voices: voices });
-            script.push({ gap: PAGE_GAP.write });
+            if (m === 'listen') {
+                const zh = zhSpeech(r[3]);
+                script.push({ text: w, alt: alt, voices: voices });
+                script.push({ gap: g.again });
+                script.push({ text: w, alt: alt, voices: voices });
+                if (zh) {
+                    script.push({ gap: g.zh });
+                    script.push({ text: zh, voices: voices, online: 'only', zh: true, tts: TTS_ZH });
+                }
+                script.push({ gap: g.next });
+            } else {
+                script.push({ text: w, alt: alt, voices: voices, online: 'first', tts: TTS_SLOW });
+                script.push({ gap: g.again });
+                script.push({ text: w, alt: alt, voices: voices, online: 'first', tts: TTS_SLOW });
+                script.push({ gap: g.write });
+            }
         });
-        script.push({ gap: PAGE_GAP.tail });
+        script.push({ gap: g.tail });
         return script;
     }
 
@@ -270,7 +321,9 @@ window.AudioExport = (function () {
             const size = kb >= 1024 ? (kb / 1024).toFixed(1) + ' MB' : Math.round(kb) + ' KB';
             let   msg  = '已导出 ' + file + ' (' + mmss(r.seconds) + ', ' + size + '), 在浏览器的下载里。';
             if (r.synth)          msg += ' 其中 ' + r.synth + ' 处音频包里没有, 已在线合成。';
-            if (r.missing.length) msg += ' ' + r.missing.length + ' 处没有录音, 已跳过 (更新音频包后再导出可补齐)。';
+            const mEn  = r.missing.length - (r.missingZh || 0);
+            if (mEn > 0)     msg += ' ' + mEn + ' 处没有录音, 已跳过 (更新音频包后再导出可补齐)。';
+            if (r.missingZh) msg += ' ' + r.missingZh + ' 个中文释义没读出来: 中文要经 TTS 代理在线合成, 到 设置 → 语音 填好代理地址再导出。';
             notify(btn, msg, false);
             if (r.missing.length) console.log('[AudioExport] 缺片段:', r.missing);
             r.file = file;
@@ -292,12 +345,14 @@ window.AudioExport = (function () {
         return run(btn, storyScript(lesson, voices), name);
     }
 
-    /** Exports one dictation-book page as a dictation MP3 (each word twice, then a pause). */
-    function exportPage(pg, rows, btn, headOf) {
+    /** Exports one dictation-book page; mode 'listen' (word, word, Chinese) or 'write' (slow, with writing pauses). */
+    function exportPage(pg, rows, btn, headOf, mode) {
+        const m      = mode === 'listen' ? 'listen' : 'write';
         const voices = window.App?.getPackVoices?.() || [];
         const n0     = rows.length ? rows[0][0] : 0;
         const n1     = rows.length ? rows[rows.length - 1][0] : 0;
-        return run(btn, pageScript(rows, voices, headOf), 'Dictation p' + String(pg).padStart(3, '0') + ' (' + n0 + '-' + n1 + ')');
+        const name   = 'Dictation p' + String(pg).padStart(3, '0') + ' (' + n0 + '-' + n1 + ') ' + m;
+        return run(btn, pageScript(rows, voices, headOf, m), name);
     }
 
     return {
@@ -310,5 +365,6 @@ window.AudioExport = (function () {
         concat      : concat,
         silentFrame : silentFrame,
         safeName    : safeName,
+        zhSpeech    : zhSpeech,
     };
 })();
